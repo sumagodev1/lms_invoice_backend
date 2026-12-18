@@ -1,0 +1,342 @@
+import { json, one, rows, type Db } from '../../db/database';
+import type { By } from '../../http/api';
+import { audit } from '../../lib/audit';
+import { addDays, today } from '../../lib/dates';
+import { displayDate } from '../../lib/format';
+import { receivedSql } from '../../modules/invoices/received';
+import { getSettings, type Settings } from '../../modules/settings/settings';
+import { workflowOf } from '../invoicing';
+import { expectedDate } from './dates';
+import { commonBlockers, deriveStatus, type InvoiceSummary } from './status';
+import type { MilestoneTerms, VerificationKind, VerificationState } from './types';
+
+/*
+ * The milestone engine (PRD §21 step 4, §19):
+ * - initialize: when a batch is approved, take its financial terms (the active course financial configuration and milestone
+ *   set effective on the batch start date) into a snapshot, and create the batch's milestones from it;
+ * - refresh: recompute each milestone's expected date, default invoice quantity, blockers and status. Run after every event
+ *   that can change them and by the scheduled job (dates move into Upcoming / Due / Overdue by themselves). Idempotent.
+ * - revise: a controlled change of an existing batch's terms, as a new snapshot revision with a reason (§7.2).
+ */
+interface BatchRow {
+  id: string;
+  status: string;
+  program_id: string | null;
+  course_id: string | null;
+  name: string | null;
+  batch_quantity: number | null;
+  approved_quantity: number | null;
+  start_date: string | null;
+  end_date: string | null;
+  annexure_type_id: string | null;
+}
+
+export interface Terms {
+  annexure: { id: string; code: string; name: string; workflow: string };
+  program: { id: string; name: string };
+  course: { id: string; name: string; code: string | null; category: string | null; duration_value: number | null; duration_unit: string | null };
+  financial: {
+    config_id: string;
+    version: number;
+    fee_per_student: string;
+    fee_includes_gst: boolean;
+    pricing_method: string;
+    billing_units: string | null;
+    tax_treatment: string;
+    gst_rate: string;
+    bid_reference: string | null;
+    effective_from: string;
+    effective_to: string | null;
+  };
+  milestone_set: { id: string; name: string; version: number; effective_from: string; effective_to: string | null };
+  milestones: MilestoneTerms[];
+}
+
+export type TermsProblem = 'NOT_APPROVED' | 'NO_FINANCIAL_CONFIG' | 'NO_MILESTONE_CONFIG' | 'PINNED_SET_NOT_ACTIVE';
+
+export const PROBLEM_TEXT: Record<TermsProblem, string> = {
+  NOT_APPROVED: 'The batch is not approved',
+  NO_FINANCIAL_CONFIG: 'No active financial configuration for this course and Annexure on the batch start date',
+  NO_MILESTONE_CONFIG: 'No active milestone configuration for this Annexure on the batch start date',
+  PINNED_SET_NOT_ACTIVE: 'The milestone configuration chosen in the financial configuration is not active on the batch start date',
+};
+
+const ITEM_COLUMNS = `sequence, code, name, description, percentage, eligibility_type, eligibility_condition, date_method,
+  date_value, fixed_date, required_verifications, required_documents, requires_approval, placement_threshold,
+  not_payable_after_days, payment_terms_days`;
+
+const lockBatch = (db: Db, id: string) =>
+  one<BatchRow>(
+    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id
+     FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+    [id],
+    db,
+  );
+
+/* The terms a batch would get now: the configurations in force on its start date. */
+export async function resolveTerms(db: Db, b: BatchRow): Promise<{ terms: Terms } | { problem: TermsProblem }> {
+  if (b.status !== 'APPROVED' || !b.course_id || !b.program_id || !b.annexure_type_id || !b.start_date) return { problem: 'NOT_APPROVED' };
+  const fin = await one<Terms['financial'] & { milestone_config_set_id: string | null }>(
+    `SELECT id AS config_id, version, fee_per_student, fee_includes_gst, pricing_method, billing_units, tax_treatment, gst_rate,
+            bid_reference, effective_from, effective_to, milestone_config_set_id
+     FROM course_financial_configs
+     WHERE course_id = $1 AND annexure_type_id = $2 AND status = 'ACTIVE'
+       AND effective_from <= $3::date AND (effective_to IS NULL OR effective_to >= $3::date)
+     ORDER BY effective_from DESC LIMIT 1`,
+    [b.course_id, b.annexure_type_id, b.start_date],
+    db,
+  );
+  if (!fin) return { problem: 'NO_FINANCIAL_CONFIG' };
+  const effective = `status = 'ACTIVE' AND effective_from <= $2::date AND (effective_to IS NULL OR effective_to >= $2::date)`;
+  const set = fin.milestone_config_set_id
+    ? await one<Terms['milestone_set']>(
+        `SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets WHERE id = $1 AND ${effective}`,
+        [fin.milestone_config_set_id, b.start_date],
+        db,
+      )
+    : /* The most specific active set: of the course, else of the program, else of the whole Annexure. */
+      await one<Terms['milestone_set']>(
+        `SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets
+         WHERE annexure_type_id = $1 AND ${effective}
+           AND (course_id = $3 OR (course_id IS NULL AND program_id = $4) OR (course_id IS NULL AND program_id IS NULL))
+         ORDER BY (course_id IS NOT NULL) DESC, (program_id IS NOT NULL) DESC, effective_from DESC LIMIT 1`,
+        [b.annexure_type_id, b.start_date, b.course_id, b.program_id],
+        db,
+      );
+  if (!set) return { problem: fin.milestone_config_set_id ? 'PINNED_SET_NOT_ACTIVE' : 'NO_MILESTONE_CONFIG' };
+  const milestones = await rows<MilestoneTerms>(
+    `SELECT ${ITEM_COLUMNS} FROM milestone_config_items WHERE set_id = $1 ORDER BY sequence`,
+    [set.id],
+    db,
+  );
+  const annexure = (await one<Terms['annexure']>('SELECT id, code, name, workflow FROM annexure_types WHERE id = $1', [b.annexure_type_id], db))!;
+  const program = (await one<Terms['program']>('SELECT id, name FROM programs WHERE id = $1', [b.program_id], db))!;
+  const course = (await one<Terms['course']>(
+    'SELECT id, name, code, category, duration_value, duration_unit FROM courses WHERE id = $1',
+    [b.course_id],
+    db,
+  ))!;
+  const { milestone_config_set_id: _pinned, ...financial } = fin;
+  return { terms: { annexure, program, course, financial, milestone_set: set, milestones } };
+}
+
+const defaultQuantity = (b: BatchRow, s: Settings): number =>
+  s.invoice_quantity_default === 'APPROVED_ELSE_ORIGINAL' && b.approved_quantity && b.approved_quantity > 0
+    ? b.approved_quantity
+    : (b.batch_quantity ?? 0);
+
+async function insertMilestones(db: Db, b: BatchRow, snapshotId: string, items: MilestoneTerms[], qty: number, only?: Set<number>) {
+  for (const m of items) {
+    if (only && !only.has(m.sequence)) continue;
+    await db.query(
+      `INSERT INTO batch_milestones (batch_id, snapshot_id, ${ITEM_COLUMNS}, expected_date, invoice_quantity)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15, $16, $17, $18, $19, $20)`,
+      [
+        b.id, snapshotId, m.sequence, m.code, m.name, m.description, m.percentage, m.eligibility_type, m.eligibility_condition,
+        m.date_method, m.date_value, m.fixed_date, json(m.required_verifications), json(m.required_documents), m.requires_approval,
+        m.placement_threshold, m.not_payable_after_days, m.payment_terms_days, expectedDate(m, b), qty,
+      ],
+    );
+  }
+}
+
+/*
+ * Starts the financial workflow of an approved batch (idempotent: a batch that has a snapshot is left as it is). Returns the
+ * reason when the configurations it needs are missing; the scheduled job tries again later.
+ */
+export async function initializeFinancialWorkflow(
+  db: Db,
+  batchId: string,
+  who: By | null,
+): Promise<{ initialized: boolean; problem?: TermsProblem }> {
+  const b = await lockBatch(db, batchId);
+  if (!b) return { initialized: false, problem: 'NOT_APPROVED' };
+  const existing = await one('SELECT 1 FROM batch_financial_snapshots WHERE batch_id = $1', [batchId], db);
+  if (existing) return { initialized: false };
+  const r = await resolveTerms(db, b);
+  if ('problem' in r) return { initialized: false, problem: r.problem };
+  const snap = (await one<{ id: string }>(
+    `INSERT INTO batch_financial_snapshots (batch_id, revision, annexure_type_id, financial_config_id, milestone_config_set_id, terms, created_by)
+     VALUES ($1, 1, $2, $3, $4, $5::jsonb, $6) RETURNING id`,
+    [b.id, r.terms.annexure.id, r.terms.financial.config_id, r.terms.milestone_set.id, json(r.terms), who?.id ?? null],
+    db,
+  ))!;
+  await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b, await getSettings(db)));
+  await audit(db, who, {
+    action: 'batch.financial_snapshot',
+    entity: 'batch',
+    recordId: b.id,
+    after: { snapshot_id: snap.id, revision: 1, financial_config: r.terms.financial, milestone_set: r.terms.milestone_set },
+  });
+  await refreshBatch(db, b.id);
+  return { initialized: true };
+}
+
+/* The active (issued) invoice of each milestone of a batch: its total, what has been received and its due date. */
+async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, InvoiceSummary>> {
+  const list = await rows<InvoiceSummary & { milestone_id: string }>(
+    `SELECT i.milestone_id, i.total_amount::text AS total, (${receivedSql('i')})::numeric(14,2)::text AS received, i.due_date
+     FROM invoices i WHERE i.batch_id = $1 AND i.status = 'ISSUED'`,
+    [batchId],
+    db,
+  );
+  return new Map(list.map(({ milestone_id, ...s }) => [milestone_id, s]));
+}
+
+/*
+ * A controlled revision of an approved batch's terms (PRD §7.2): a new snapshot from the configurations in force now, with a
+ * reason. Milestones without an invoice take the new terms; a milestone with an invoice keeps its own.
+ */
+export async function reviseTerms(db: Db, batchId: string, who: By, reason: string): Promise<{ revision: number } | { problem: TermsProblem }> {
+  const b = await lockBatch(db, batchId);
+  if (!b) return { problem: 'NOT_APPROVED' };
+  const last = await one<{ revision: number }>('SELECT max(revision) AS revision FROM batch_financial_snapshots WHERE batch_id = $1', [batchId], db);
+  if (!last?.revision) return { problem: 'NOT_APPROVED' };
+  const r = await resolveTerms(db, b);
+  if ('problem' in r) return r;
+  const revision = last.revision + 1;
+  const snap = (await one<{ id: string }>(
+    `INSERT INTO batch_financial_snapshots (batch_id, revision, annexure_type_id, financial_config_id, milestone_config_set_id, terms, reason, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8) RETURNING id`,
+    [b.id, revision, r.terms.annexure.id, r.terms.financial.config_id, r.terms.milestone_set.id, json(r.terms), reason, who.id],
+    db,
+  ))!;
+  const invoiced = await invoiceSummaries(db, batchId);
+  const current = await rows<{ id: string; sequence: number }>('SELECT id, sequence FROM batch_milestones WHERE batch_id = $1', [batchId], db);
+  const wanted = new Set(r.terms.milestones.map((m) => m.sequence));
+  for (const m of current)
+    if (!wanted.has(m.sequence) && !invoiced.has(m.id)) await db.query('DELETE FROM batch_milestones WHERE id = $1', [m.id]);
+  for (const t of r.terms.milestones) {
+    const row = current.find((c) => c.sequence === t.sequence);
+    if (row && invoiced.has(row.id)) continue;
+    if (row)
+      await db.query(
+        `UPDATE batch_milestones SET snapshot_id = $2, code = $3, name = $4, description = $5, percentage = $6, eligibility_type = $7,
+           eligibility_condition = $8, date_method = $9, date_value = $10, fixed_date = $11, required_verifications = $12::jsonb,
+           required_documents = $13::jsonb, requires_approval = $14, placement_threshold = $15, not_payable_after_days = $16,
+           payment_terms_days = $17, updated_at = now(), updated_by = $18
+         WHERE id = $1`,
+        [
+          row.id, snap.id, t.code, t.name, t.description, t.percentage, t.eligibility_type, t.eligibility_condition, t.date_method,
+          t.date_value, t.fixed_date, json(t.required_verifications), json(t.required_documents), t.requires_approval,
+          t.placement_threshold, t.not_payable_after_days, t.payment_terms_days, who.id,
+        ],
+      );
+  }
+  const have = new Set(current.map((c) => c.sequence));
+  await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b, await getSettings(db)), new Set([...wanted].filter((s) => !have.has(s))));
+  await audit(db, who, {
+    action: 'batch.terms_revision',
+    entity: 'batch',
+    recordId: b.id,
+    reason,
+    after: { snapshot_id: snap.id, revision, financial_config: r.terms.financial, milestone_set: r.terms.milestone_set },
+  });
+  await refreshBatch(db, b.id);
+  return { revision };
+}
+
+interface MilestoneRow extends MilestoneTerms {
+  id: string;
+  expected_date: string | null;
+  invoice_quantity: number;
+  invoice_quantity_source: 'DEFAULT' | 'MANUAL';
+  status: string;
+  can_generate: boolean;
+  blockers: string[];
+  not_eligible: boolean;
+}
+
+/* The live verifications of a batch, with the kinds of their documents and the placement %. */
+export async function verificationStates(db: Db, batchId: string): Promise<Map<VerificationKind, VerificationState>> {
+  const list = await rows<VerificationState>(
+    `SELECT v.kind, v.status, v.event_date,
+            coalesce((SELECT json_agg(DISTINCT d.kind) FROM documents d
+                      WHERE d.owner_type = 'VERIFICATION' AND d.owner_id = v.id AND d.deleted_at IS NULL), '[]') AS documents,
+            p.placement_percentage
+     FROM milestone_verifications v LEFT JOIN placement_verifications p ON p.verification_id = v.id
+     WHERE v.batch_id = $1 AND v.status IN ('SUBMITTED', 'APPROVED')`,
+    [batchId],
+    db,
+  );
+  return new Map(list.map((v) => [v.kind, v]));
+}
+
+/*
+ * Recomputes every milestone of a batch; writes only what changed. Returns the number of milestones changed. Locks the batch
+ * (domain/locks.ts), so it never writes a status worked out from values that another request is changing.
+ */
+export async function refreshBatch(db: Db, batchId: string, when: string = today()): Promise<number> {
+  const b = await one<BatchRow>(
+    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id
+     FROM batches WHERE id = $1 FOR UPDATE`,
+    [batchId],
+    db,
+  );
+  if (!b) return 0;
+  const snap = await one<{ terms: Terms }>(
+    'SELECT terms FROM batch_financial_snapshots WHERE batch_id = $1 ORDER BY revision DESC LIMIT 1',
+    [batchId],
+    db,
+  );
+  if (!snap) return 0;
+  const workflow = workflowOf(snap.terms.annexure.workflow);
+  const settings = await getSettings(db);
+  const verifications = await verificationStates(db, batchId);
+  const invoices = await invoiceSummaries(db, batchId);
+  const milestones = await rows<MilestoneRow>(
+    `SELECT id, ${ITEM_COLUMNS}, expected_date, invoice_quantity, invoice_quantity_source, status, can_generate, blockers, not_eligible
+     FROM batch_milestones WHERE batch_id = $1 ORDER BY sequence`,
+    [batchId],
+    db,
+  );
+  const ctx = { today: when, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, verifications };
+  let changed = 0;
+  for (const m of milestones) {
+    const invoice = invoices.get(m.id) ?? null;
+    const expected = invoice ? m.expected_date : expectedDate(m, b);
+    const quantity = !invoice && m.invoice_quantity_source === 'DEFAULT' ? defaultQuantity(b, settings) || m.invoice_quantity : m.invoice_quantity;
+    const blockers = [
+      ...commonBlockers({ batchStatus: b.status, expectedDate: expected, today: when, invoiceQuantity: quantity }),
+      ...workflow.conditionBlockers(m, ctx),
+    ];
+    let notEligible = m.not_eligible;
+    /* The stipulated period of the placement condition has passed (OPEN_QUESTIONS Q-21): not payable, never a receivable. */
+    if (
+      !invoice && !notEligible && m.eligibility_type === 'PLACEMENT' && m.not_payable_after_days && expected &&
+      when > addDays(expected, m.not_payable_after_days) && blockers.length > 0
+    ) {
+      notEligible = true;
+      const reasonText = `Placement condition not met within ${m.not_payable_after_days} days after ${displayDate(expected)}`;
+      await db.query(
+        `UPDATE batch_milestones SET not_eligible = true, not_eligible_reason = $2, not_eligible_at = now(), not_eligible_by = NULL WHERE id = $1`,
+        [m.id, reasonText],
+      );
+      await audit(db, null, { action: 'milestone.not_eligible', entity: 'batch_milestone', recordId: m.id, reason: reasonText });
+    }
+    const s = deriveStatus({
+      today: when,
+      upcomingWindowDays: settings.upcoming_window_days,
+      batchStatus: b.status,
+      expectedDate: expected,
+      notEligible,
+      invoice,
+      blockers,
+    });
+    const same =
+      m.expected_date === expected &&
+      m.invoice_quantity === quantity &&
+      m.status === s.status &&
+      m.can_generate === s.canGenerate &&
+      JSON.stringify(m.blockers) === JSON.stringify(s.blockers);
+    if (same) continue;
+    changed += 1;
+    await db.query(
+      `UPDATE batch_milestones SET expected_date = $2, invoice_quantity = $3, status = $4, can_generate = $5, blockers = $6::jsonb,
+         status_refreshed_at = now(), updated_at = now()
+       WHERE id = $1`,
+      [m.id, expected, quantity, s.status, s.canGenerate, json(s.blockers)],
+    );
+  }
+  return changed;
+}

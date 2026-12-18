@@ -1,0 +1,34 @@
+import { env } from '../config/env';
+import { one } from '../db/database';
+import { logger } from '../lib/logger';
+import { JOBS, runJob } from './jobs';
+
+/*
+ * A small in-process scheduler: every JOBS_TICK_SECONDS it runs each job whose interval has passed since its last run (read
+ * from job_runs, so a restart does not run everything again). Several processes may run it: the job locks keep one run at a time.
+ */
+export function startScheduler(): () => void {
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (const job of JOBS) {
+        const last = await one<{ due: boolean }>(
+          `SELECT (max(started_at) IS NULL OR max(started_at) <= now() - make_interval(mins => $2)) AS due FROM job_runs WHERE job = $1`,
+          [job.key, job.everyMinutes],
+        );
+        if (last?.due) await runJob(job);
+      }
+    } catch (err) {
+      logger.error({ err }, 'scheduler tick failed');
+    } finally {
+      busy = false;
+    }
+  };
+  const timer = setInterval(() => void tick(), env.JOBS_TICK_SECONDS * 1000);
+  timer.unref();
+  void tick();
+  logger.info(`Scheduler started (every ${env.JOBS_TICK_SECONDS} s)`);
+  return () => clearInterval(timer);
+}

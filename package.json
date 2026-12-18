@@ -1,0 +1,74 @@
+{
+  "name": "sarthi-invoicing-api",
+  "version": "0.2.0",
+  "description": "SARTHI automated PO, Annexure-wise invoicing, milestone and payment management: API",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "demo": "tsx scripts/demo.ts",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "db:migrate": "tsx src/db/cli.ts migrate",
+    "db:status": "tsx src/db/cli.ts status",
+    "db:migrate:prod": "node dist/db/cli.js migrate",
+    "admin:create": "tsx src/db/cli.ts create-admin",
+    "admin:create:prod": "node dist/db/cli.js create-admin",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:pg": "vitest run --mode postgres --no-file-parallelism",
+    "env:fill": "node scripts/env-fill.mjs",
+    "pg:look": "tsx scripts/pg-check.ts look",
+    "pg:check": "tsx scripts/pg-check.ts run",
+    "pg:rehearse": "tsx scripts/pg-check.ts rehearse",
+    "docs:api": "vitest run tests/access.test.ts -u"
+  },
+  "dependencies": {
+    "@asteasolutions/zod-to-openapi": "^7.3.0",
+    "@electric-sql/pglite": "^0.3.0",
+    "bcryptjs": "^3.0.2",
+    "compression": "^1.7.5",
+    "cors": "^2.8.5",
+    "decimal.js": "^10.4.3",
+    "dotenv": "^16.4.5",
+    "exceljs": "^4.4.0",
+    "express": "^4.21.1",
+    "express-rate-limit": "^7.4.1",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^2.0.0",
+    "pdfkit": "^0.17.2",
+    "pg": "^8.13.1",
+    "pino": "^9.5.0",
+    "pino-http": "^10.3.0",
+    "swagger-ui-express": "^5.0.1",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/compression": "^1.7.5",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.9.0",
+    "@types/pdfkit": "^0.17.0",
+    "@types/pg": "^8.11.10",
+    "@types/supertest": "^6.0.2",
+    "@types/swagger-ui-express": "^4.1.6",
+    "pino-pretty": "^11.3.0",
+    "supertest": "^7.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
+  },
+  "overrides": {
+    "exceljs": {
+      "unzipper": "^0.12.5",
+      "uuid": "^11.1.1"
+    }
+  }
+}

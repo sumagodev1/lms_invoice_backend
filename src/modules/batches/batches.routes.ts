@@ -1,0 +1,242 @@
+import { z } from 'zod';
+import { Api, by } from '../../http/api';
+import { created, ok } from '../../http/respond';
+import { hasChange, idParams, isoDate, NO_CHANGE, optionalText, paging, positiveInt, queryFlag, reason, text, uuid } from '../../http/schemas';
+import { batchMilestonesService } from './batch-milestones.service';
+import { batchesService, conflictsService } from './batches.service';
+
+/* Batch management (PRD §4), a batch's milestones (§19) and the review of API differences (§4.6). */
+export const batchesApi = new Api('Batches');
+
+const approvedQuantity = z
+  .number({ invalid_type_error: 'Approved candidates must be a number' })
+  .int('Approved candidates must be a whole number')
+  .min(0, 'Approved candidates cannot be negative')
+  .nullable();
+
+const fields = {
+  program_id: uuid,
+  course_id: uuid,
+  name: text('Batch name', 1, 200),
+  batch_quantity: positiveInt('Batch quantity'),
+  approved_quantity: approvedQuantity.optional(),
+  start_date: isoDate('Batch start date'),
+  end_date: isoDate('Batch end date'),
+  annexure_type_id: uuid,
+  client_po_number: optionalText('Client PO number', 60).optional(),
+  client_po_line_item: optionalText('Client PO line item', 20).optional(),
+  client_id: uuid.nullable().optional(),
+  remarks: optionalText('Remarks', 2000).optional(),
+};
+
+batchesApi.get(
+  '/batches',
+  {
+    auth: 'user',
+    can: 'batches.view',
+    summary: 'Batches, newest start date first, with their milestones in short',
+    query: z
+      .object({
+        ...paging,
+        search: z.string().trim().max(100).optional(),
+        program_id: uuid.optional(),
+        course_id: uuid.optional(),
+        annexure_type_id: uuid.optional(),
+        status: z.enum(['DRAFT', 'APPROVED', 'CANCELLED']).optional(),
+        source: z.enum(['API', 'MANUAL']).optional(),
+        conflicts: queryFlag.optional(),
+      })
+      .strict(),
+  },
+  async (c) => {
+    const r = await batchesService.list(c.query);
+    ok(c.res, r.data, undefined, r.meta);
+  },
+);
+
+batchesApi.get(
+  '/batches/:id',
+  { auth: 'user', can: 'batches.view', summary: 'One batch: its terms, milestones and open API differences', params: idParams, notFound: 'Batch not found' },
+  async (c) => ok(c.res, await batchesService.get(c.params.id)),
+);
+
+batchesApi.post(
+  '/batches',
+  {
+    auth: 'user',
+    can: 'batches.create',
+    summary: 'Creates a batch by hand (manual fallback when the API is not available); it starts as a draft',
+    status: 201,
+    body: z.object(fields).strict(),
+  },
+  async (c) => created(c.res, await batchesService.create(by(c), c.body), 'Batch saved as draft'),
+);
+
+batchesApi.patch(
+  '/batches/:id',
+  {
+    auth: 'user',
+    can: 'batches.edit',
+    summary:
+      'Changes a batch. After approval only the name, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason',
+    params: idParams,
+    notFound: 'Batch not found',
+    body: z
+      .object({
+        program_id: uuid.optional(),
+        course_id: uuid.optional(),
+        name: fields.name.optional(),
+        batch_quantity: fields.batch_quantity.optional(),
+        approved_quantity: approvedQuantity.optional(),
+        start_date: fields.start_date.optional(),
+        end_date: fields.end_date.optional(),
+        annexure_type_id: uuid.optional(),
+        client_po_number: fields.client_po_number,
+        client_po_line_item: fields.client_po_line_item,
+        client_id: fields.client_id,
+        remarks: fields.remarks,
+        reason: reason.optional(),
+      })
+      .strict()
+      .refine(({ reason: _r, ...rest }) => hasChange(rest), NO_CHANGE),
+  },
+  async (c) => {
+    const { reason: why, ...body } = c.body;
+    ok(c.res, await batchesService.update(by(c), c.params.id, body, why), 'Batch updated');
+  },
+);
+
+batchesApi.post(
+  '/batches/:id/approve',
+  {
+    auth: 'user',
+    can: 'batches.approve',
+    summary:
+      'Approves a complete draft. Its financial workflow starts at once when the course has an active financial configuration and milestone set on the start date',
+    params: idParams,
+    notFound: 'Batch not found',
+  },
+  async (c) => {
+    const r = await batchesService.approve(by(c), c.params.id);
+    ok(c.res, r, r.financial.initialized ? 'Batch approved; milestones created' : `Batch approved. Milestones not created yet: ${r.financial.problem}`);
+  },
+);
+
+batchesApi.post(
+  '/batches/:id/cancel',
+  {
+    auth: 'user',
+    can: 'batches.cancel',
+    summary: 'Cancels a batch, with a reason; it stays in the history',
+    params: idParams,
+    notFound: 'Batch not found',
+    body: z.object({ reason }).strict(),
+  },
+  async (c) => ok(c.res, await batchesService.cancel(by(c), c.params.id, c.body.reason), 'Batch cancelled'),
+);
+
+batchesApi.delete(
+  '/batches/:id',
+  { auth: 'user', can: 'batches.delete', summary: 'Deletes a draft batch (an approved batch is cancelled instead)', params: idParams, notFound: 'Batch not found' },
+  async (c) => {
+    await batchesService.remove(by(c), c.params.id);
+    ok(c.res, null, 'Draft batch deleted');
+  },
+);
+
+batchesApi.post(
+  '/batches/:id/initialize',
+  {
+    auth: 'user',
+    can: 'batches.approve',
+    summary: 'Starts the financial workflow of an approved batch whose configurations were missing at approval',
+    params: idParams,
+    notFound: 'Batch not found',
+  },
+  async (c) => ok(c.res, await batchesService.initialize(by(c), c.params.id), 'Milestones created'),
+);
+
+batchesApi.post(
+  '/batches/:id/revise-terms',
+  {
+    auth: 'user',
+    can: 'financial_config.activate',
+    summary:
+      'A controlled revision of the batch\'s financial terms from the configurations now in force (new snapshot revision, with a reason). Milestones with an invoice keep their terms',
+    params: idParams,
+    notFound: 'Batch not found',
+    body: z.object({ reason }).strict(),
+  },
+  async (c) => ok(c.res, await batchesService.revise(by(c), c.params.id, c.body.reason), 'Terms revised'),
+);
+
+batchesApi.get(
+  '/batches/:id/history',
+  { auth: 'user', can: 'batches.view_history', summary: 'Change history of the batch, its milestones, verifications and API differences', params: idParams, notFound: 'Batch not found' },
+  async (c) => {
+    await batchesService.get(c.params.id);
+    ok(c.res, await batchesService.history(c.params.id));
+  },
+);
+
+/* ── Milestones of a batch ─────────────────────────────────────────────────────────────────────────────────────────── */
+batchesApi.get(
+  '/batches/:id/milestones',
+  { auth: 'user', can: 'batches.view', summary: 'The batch\'s milestones: expected date, status, invoice quantity and what still blocks invoicing', params: idParams, notFound: 'Batch not found' },
+  async (c) => {
+    await batchesService.get(c.params.id);
+    ok(c.res, await batchMilestonesService.list(c.params.id));
+  },
+);
+
+batchesApi.post(
+  '/batch-milestones/:id/not-eligible',
+  {
+    auth: 'user',
+    can: 'verifications.mark_not_eligible',
+    summary: 'Marks a milestone Not Eligible (it is no longer counted as receivable), with a reason',
+    params: idParams,
+    notFound: 'Milestone not found',
+    body: z.object({ reason }).strict(),
+  },
+  async (c) => ok(c.res, await batchMilestonesService.setNotEligible(by(c), c.params.id, true, c.body.reason), 'Milestone marked Not Eligible'),
+);
+
+batchesApi.post(
+  '/batch-milestones/:id/eligible-again',
+  {
+    auth: 'user',
+    can: 'verifications.mark_not_eligible',
+    summary: 'Takes back a Not Eligible mark, with a reason',
+    params: idParams,
+    notFound: 'Milestone not found',
+    body: z.object({ reason }).strict(),
+  },
+  async (c) => ok(c.res, await batchMilestonesService.setNotEligible(by(c), c.params.id, false, c.body.reason), 'Milestone is eligible again'),
+);
+
+/* ── Differences between the API and SARTHI ────────────────────────────────────────────────────────────────────────── */
+batchesApi.get(
+  '/batch-conflicts',
+  {
+    auth: 'user',
+    can: 'batches.view',
+    summary: 'API values that differ from the values SARTHI keeps, waiting for review',
+    query: z.object({ status: z.enum(['OPEN', 'ACCEPTED', 'DISMISSED']).optional(), batch_id: uuid.optional() }).strict(),
+  },
+  async (c) => ok(c.res, await conflictsService.list(c.query)),
+);
+
+for (const [action, accept] of [['accept', true], ['dismiss', false]] as const)
+  batchesApi.post(
+    `/batch-conflicts/:id/${action}`,
+    {
+      auth: 'user',
+      can: 'batches.edit',
+      summary: accept ? 'Takes the API value into the batch' : 'Keeps the SARTHI value and closes the difference',
+      params: idParams,
+      notFound: 'Conflict not found',
+      body: z.object({ note: text('Note', 3, 1000) }).strict(),
+    },
+    async (c) => ok(c.res, await conflictsService.resolve(by(c), c.params.id, accept, c.body.note), accept ? 'API value taken' : 'Difference dismissed'),
+  );
