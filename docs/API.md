@@ -99,7 +99,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/batches/:id/cancel` | `batches.cancel` | Cancels a batch, with a reason; it stays in the history |
 | DELETE | `/batches/:id` | `batches.delete` | Deletes a draft batch (an approved batch is cancelled instead) |
 | POST | `/batches/:id/initialize` | `batches.approve` | Starts the financial workflow of an approved batch whose configurations were missing at approval |
-| POST | `/batches/:id/revise-terms` | `financial_config.activate` | A controlled revision of the batch's financial terms from the configurations now in force (new snapshot revision, with a reason). Milestones with an invoice keep their terms |
+| POST | `/batches/:id/revise-terms` | `financial_config.activate` | Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (only while no invoice is issued), or to another fee, which is then the fee of the course from the start date of the batch (needs financial_config.configure). Milestones with an invoice keep their terms |
 | GET | `/batches/:id/history` | `batches.view_history` | Change history of the batch, its milestones, verifications and API differences |
 | GET | `/batches/:id/milestones` | `batches.view` | The batch's milestones: expected date, status, invoice quantity and what still blocks invoicing |
 | POST | `/batch-milestones/:id/not-eligible` | `verifications.mark_not_eligible` | Marks a milestone Not Eligible (it is no longer counted as receivable), with a reason |
@@ -258,8 +258,8 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 
 | Method | Path | Permission | What it does |
 |---|---|---|---|
-| GET | `/lobby` | `batches.view` | The batches waiting for their configuration, with what each still needs |
-| GET | `/lobby/count` | `batches.view` | How many batches wait in the lobby |
+| GET | `/lobby` | `batches.view` | The started batches: first those waiting for their configuration, with what each still needs, then those of the other system whose invoicing is already configured, with what it follows |
+| GET | `/lobby/count` | `batches.view` | How many started batches wait for their configuration, and how many have it |
 | POST | `/lobby/:id/course` | `batches.edit` | Says which course the batch is of, for all batches of that course of the other system: an existing one, or a new one (which needs masters.create) |
 
 ## Scheduled jobs

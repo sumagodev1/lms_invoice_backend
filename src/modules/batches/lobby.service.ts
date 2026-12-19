@@ -2,12 +2,15 @@ import { database, one, rows, transaction } from '../../db/database';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
+import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
 import { needsOf, WAITING_COLUMNS, type Need, type WaitingBatch } from './start';
 
 /*
- * The lobby: batches that came from the other system, or are approved, and whose milestones have not started because something
- * is still missing (modules/batches/start.ts). It only shows and answers what is missing; the batches go on by themselves.
+ * The started courses. Those that wait: they came from the other system, or are approved, and their milestones have not started
+ * because something is still missing (modules/batches/start.ts). It only shows and answers what is missing; the batches go on by
+ * themselves. And those from the other system whose invoicing is already configured: they are read only here, and change only
+ * through POST /batches/:id/revise-terms (OPEN_QUESTIONS Q-58).
  */
 interface LobbyRow extends WaitingBatch {
   external_id: string | null;
@@ -21,15 +24,49 @@ interface LobbyRow extends WaitingBatch {
   course_name: string | null;
   annexure_name: string | null;
   created_at: Date;
+  state: 'WAITING' | 'CONFIGURED';
+  /* The first start date of the waiting batches of its course: from when a fee is needed. */
+  waiting_from: string | null;
+  /* What its invoicing follows, once configured. */
+  configured: {
+    revision: number;
+    at: string;
+    by: string | null;
+    annexure_name: string;
+    fee_per_student: string;
+    fee_includes_gst: boolean;
+    pricing_method: string;
+    billing_units: string | null;
+    tax_treatment: string;
+    gst_rate: string;
+    milestones: { code: string; percentage: string; status: string; invoiced: boolean }[];
+  } | null;
   needs: Need[];
   /* Courses of the same program that could be the one it is called there: same name or code. */
   suggestions: { id: string; name: string; code: string | null; category: string | null }[];
 }
 
+const hasTerms = (b: string) => `EXISTS (SELECT 1 FROM batch_financial_snapshots x WHERE x.batch_id = ${b}.id)`;
+const WAITING = (b: string) => `(${b}.deleted_at IS NULL AND ((${b}.status = 'DRAFT' AND ${b}.source = 'API') OR (${b}.status = 'APPROVED' AND NOT ${hasTerms(b)})))`;
+const CONFIGURED = (b: string) => `(${b}.deleted_at IS NULL AND ${b}.status = 'APPROVED' AND ${b}.source = 'API' AND ${hasTerms(b)})`;
+
 const FROM = `FROM batches b LEFT JOIN programs p ON p.id = b.program_id LEFT JOIN courses c ON c.id = b.course_id
   LEFT JOIN annexure_types t ON t.id = b.annexure_type_id LEFT JOIN centres ce ON ce.id = b.centre_id
-  WHERE b.deleted_at IS NULL AND ((b.status = 'DRAFT' AND b.source = 'API')
-    OR (b.status = 'APPROVED' AND NOT EXISTS (SELECT 1 FROM batch_financial_snapshots s WHERE s.batch_id = b.id)))`;
+  LEFT JOIN LATERAL (SELECT s.revision, s.terms, s.created_at, s.created_by FROM batch_financial_snapshots s WHERE s.batch_id = b.id ORDER BY s.revision DESC LIMIT 1) s ON true
+  LEFT JOIN users su ON su.id = s.created_by`;
+const TERMS = `CASE WHEN s.revision IS NOT NULL THEN json_build_object('revision', s.revision, 'at', s.created_at, 'by', su.name, 'annexure_name', t.name,
+    'fee_per_student', s.terms#>>'{financial,fee_per_student}', 'fee_includes_gst', s.terms#>'{financial,fee_includes_gst}', 'pricing_method', s.terms#>>'{financial,pricing_method}',
+    'billing_units', s.terms#>>'{financial,billing_units}', 'tax_treatment', s.terms#>>'{financial,tax_treatment}', 'gst_rate', s.terms#>>'{financial,gst_rate}',
+    'milestones', (SELECT coalesce(json_agg(json_build_object('code', m.code, 'percentage', m.percentage::text, 'status', m.status,
+        'invoiced', EXISTS (SELECT 1 FROM invoices i WHERE i.milestone_id = m.id AND i.status = 'ISSUED')) ORDER BY m.sequence), '[]') FROM batch_milestones m WHERE m.batch_id = b.id)) END`;
+
+export interface LobbyQuery {
+  page: number;
+  limit: number;
+  state?: 'WAITING' | 'CONFIGURED';
+  search?: string;
+  centre_id?: string;
+}
 
 const suggest = (b: WaitingBatch) =>
   rows<LobbyRow['suggestions'][number]>(
@@ -40,18 +77,40 @@ const suggest = (b: WaitingBatch) =>
   );
 
 export const lobbyService = {
-  async list() {
+  /* Those that wait come first, the one that started first on top; then the configured ones, the latest on top. */
+  async list(q: LobbyQuery) {
+    const params: unknown[] = [];
+    const where = [q.state === 'WAITING' ? WAITING('b') : q.state === 'CONFIGURED' ? CONFIGURED('b') : `(${WAITING('b')} OR ${CONFIGURED('b')})`];
+    if (q.search) {
+      params.push(`%${q.search.toLowerCase()}%`);
+      where.push(`concat_ws(' ', lower(b.name), lower(b.external_code), lower(c.name), lower(b.external_course->>'name'), lower(ce.name)) LIKE $${params.length}`);
+    }
+    if (q.centre_id) {
+      params.push(q.centre_id);
+      where.push(`b.centre_id = $${params.length}`);
+    }
+    const from = `${FROM} WHERE ${where.join(' AND ')}`;
+    const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
     const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions'>>(
       `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
-              p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at
-       ${FROM} ORDER BY b.start_date NULLS LAST, b.created_at, b.id LIMIT 500`,
+              p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at,
+              CASE WHEN s.revision IS NULL THEN 'WAITING' ELSE 'CONFIGURED' END AS state, ${TERMS} AS configured,
+              (SELECT min(w.start_date) FROM batches w WHERE w.course_id = b.course_id AND ${WAITING('w')}) AS waiting_from
+       ${from}
+       ORDER BY s.revision IS NOT NULL, CASE WHEN s.revision IS NULL THEN b.start_date END NULLS LAST, b.start_date DESC, b.created_at, b.id
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, q.limit, (q.page - 1) * q.limit],
     );
-    const out: LobbyRow[] = [];
-    for (const b of list) out.push({ ...b, needs: await needsOf(database(), b), suggestions: b.course_id ? [] : await suggest(b) });
-    return out;
+    const data: LobbyRow[] = [];
+    for (const b of list)
+      data.push(b.state === 'CONFIGURED' ? { ...b, needs: [], suggestions: [] } : { ...b, needs: await needsOf(database(), b), suggestions: b.course_id ? [] : await suggest(b) });
+    return { data, meta: pageMeta(q.page, q.limit, total) };
   },
 
-  count: async () => (await one<{ waiting: number }>(`SELECT count(*)::int AS waiting ${FROM}`))!,
+  count: async () =>
+    (await one<{ waiting: number; configured: number }>(
+      `SELECT count(*) FILTER (WHERE ${WAITING('b')})::int AS waiting, count(*) FILTER (WHERE ${CONFIGURED('b')})::int AS configured FROM batches b`,
+    ))!,
 
   /*
    * Says which course of here a course of the other system is, once and for all its batches: one that exists, or a new one named

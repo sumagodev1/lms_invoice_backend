@@ -84,7 +84,10 @@ export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
     else if (all.length > 1) out.push({ code: 'ANNEXURE_CHOICE', text: 'This course has more than one Annexure: choose the one of this batch' });
   } else if (b.start_date) {
     const r = await resolveTerms(db, { ...b, status: 'APPROVED' });
-    if ('problem' in r && r.problem !== 'NOT_APPROVED') out.push({ code: r.problem === 'NO_FINANCIAL_CONFIG' ? 'FEE' : 'MILESTONES', text: PROBLEM_TEXT[r.problem] });
+    const on = `${displayDate(b.start_date)}, the start date of the batch`;
+    if ('problem' in r && r.problem === 'NO_FINANCIAL_CONFIG') out.push({ code: 'FEE', text: `The course has no fee under the Annexure of this batch on ${on}` });
+    else if ('problem' in r && r.problem === 'NO_MILESTONE_CONFIG') out.push({ code: 'MILESTONES', text: `The payment terms of the Annexure are not in force on ${on}: let them apply from that day or earlier` });
+    else if ('problem' in r && r.problem !== 'NOT_APPROVED') out.push({ code: 'MILESTONES', text: PROBLEM_TEXT[r.problem] });
   }
   /* Never invoiced on the places of the batch while the system that keeps the students has not said how many there are. */
   if (b.students_from && !(b.approved_quantity && b.approved_quantity > 0)) out.push({ code: 'STUDENTS', text: `${b.students_from} has not given the number of students yet` });

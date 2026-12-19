@@ -36,6 +36,13 @@ export const batchMilestonesService = {
       if (m.status === 'CANCELLED') throw AppError.state('The batch is cancelled.');
       if (m.not_eligible === notEligible)
         throw AppError.state(notEligible ? 'The milestone is already Not Eligible.' : 'The milestone is not marked Not Eligible.');
+      const left = await one<{ left: boolean }>(
+        `SELECT NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.terms->'milestones') x WHERE (x->>'sequence')::int = m.sequence) AS left
+         FROM batch_milestones m JOIN batch_financial_snapshots s ON s.batch_id = m.batch_id WHERE m.id = $1 ORDER BY s.revision DESC LIMIT 1`,
+        [id],
+        tx,
+      );
+      if (left?.left) throw AppError.state('This milestone is no longer part of the terms of the batch.');
       await tx.query(
         notEligible
           ? 'UPDATE batch_milestones SET not_eligible = true, not_eligible_reason = $2, not_eligible_at = now(), not_eligible_by = $3, updated_at = now(), updated_by = $3 WHERE id = $1'

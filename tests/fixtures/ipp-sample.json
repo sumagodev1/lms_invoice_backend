@@ -1,0 +1,42 @@
+{
+  "success": true,
+  "status": 200,
+  "message": "Data retrieved successfully",
+  "data": [
+    {
+      "id": "3f0d2c5e-7f3a-4a52-9f0e-2f4f3c1b9a10",
+      "code": "IPP-B-0007",
+      "name": "Sample Batch 7",
+      "status": "ENDED",
+      "program": { "code": "IPP", "name": "3 Month Internship Placement Program" },
+      "course": { "id": "b1c7a4d2-58f5-4e0b-8c53-6f6b8f0f2d11", "code": "T01", "name": "Full Stack Development" },
+      "centre": { "id": "a7e0c9f4-0c1b-4a53-bb0a-3f1f5f0f9e21", "code": "NC-1", "name": "Sample Centre Nashik" },
+      "district": { "id": "c2b3f7aa-92c0-4a7e-8f53-7d0b0b1c4d31", "name": "Nashik" },
+      "size": 30,
+      "students": 28,
+      "start_date": "2026-09-10",
+      "end_date": "2026-12-14",
+      "started_at": "2026-09-10T05:40:12.000Z",
+      "ended_at": "2026-12-14T11:20:45.000Z",
+      "updated_at": "2026-12-14T11:20:45.000Z"
+    },
+    {
+      "id": "9c41e6b8-2d75-4f19-a3c6-58e07d1b4f62",
+      "code": "IPP-B-0012",
+      "name": "Sample Batch 12",
+      "status": "ONGOING",
+      "program": { "code": "IPP", "name": "3 Month Internship Placement Program" },
+      "course": { "id": "e58a1f30-6b94-4c27-9d82-0a7c3e5f1b48", "code": "T02", "name": "Data Science" },
+      "centre": { "id": "d40b7e15-83fa-4926-b1d7-6c92a5e8f073", "code": "PC-1", "name": "Sample Centre Pune" },
+      "district": { "id": "71f6c2d9-4e0a-4b38-8a5d-b93e1c7f2064", "name": "Pune" },
+      "size": 30,
+      "students": 30,
+      "start_date": "2026-12-15",
+      "end_date": "2027-03-15",
+      "started_at": "2026-12-15T06:05:30.000Z",
+      "ended_at": null,
+      "updated_at": "2026-12-15T06:05:30.000Z"
+    }
+  ],
+  "meta": { "total": 2 }
+}

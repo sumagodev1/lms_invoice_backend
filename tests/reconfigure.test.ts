@@ -1,0 +1,234 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { setToday } from '../src/lib/dates';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
+
+/*
+ * A batch whose invoicing is already configured: shown in the started courses as configured and read only, and changed only on
+ * purpose, with a reason, as a new revision of its terms (OPEN_QUESTIONS Q-58). All values are made up.
+ */
+let t: TestContext;
+let one: string;
+let two: string;
+beforeAll(async () => {
+  t = await createTestContext();
+  one = await annexureId(t.db, 'ANNEXURE_1');
+  two = await annexureId(t.db, 'ANNEXURE_2');
+  const bank = { bank_name: 'Test Bank', bank_account_name: 'Test Vendor Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'TEST0000001', bank_branch: 'Test Branch' };
+  const co = await t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A', ...bank });
+  expect(co.status, JSON.stringify(co.body)).toBe(201);
+  expect((await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5' })).status).toBe(201);
+});
+afterAll(() => setToday('2026-12-18'));
+
+const change = (id: string, body: object, who: 'super' | 'admin' | 'user' = 'super') => t.as(who).post(`/batches/${id}/revise-terms`, { reason: 'Configured wrongly', ...body });
+const fee = (fee_per_student: string, over: object = {}) => ({ fee_per_student, fee_includes_gst: false, tax_treatment: 'TAXABLE', gst_rate: '18', ...over });
+const shares = async (id: string) => (await milestonesOf(t, id)).map((m) => `${m.code} ${m.percentage} ${m.status}`);
+const fees = async (courseId: string) =>
+  (await t.db.query<{ annexure_type_id: string; fee: string; effective_from: string; effective_to: string | null; status: string }>(
+    'SELECT annexure_type_id, fee_per_student::text AS fee, effective_from, effective_to, status FROM course_financial_configs WHERE course_id = $1 ORDER BY created_at, version', [courseId],
+  )).rows;
+async function invoiceFirst(batchId: string) {
+  setToday('2027-01-05');
+  const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind: 'COMMENCEMENT', event_date: '2027-01-02' });
+  await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
+  const r = await t.as('super').post(`/batch-milestones/${(await milestonesOf(t, batchId))[0]!.id}/invoices`);
+  expect(r.status, JSON.stringify(r.body)).toBe(201);
+  return r.body.data as { id: string; invoice_number: string };
+}
+
+describe('the started courses', () => {
+  /* Batches as the synchronization leaves them (tests/started-batches.test.ts proves that part). */
+  const fromThere = (id: string, code: string) => t.db.query("UPDATE batches SET source = 'API', external_id = $2, external_code = $2, external_started_at = now() WHERE id = $1", [id, code]);
+  interface Row {
+    id: string;
+    name: string;
+    state: string;
+    waiting_from: string | null;
+    needs: { code: string }[];
+    configured: { revision: number; by: string | null; annexure_name: string; fee_per_student: string; milestones: { code: string; invoiced: boolean }[] } | null;
+  }
+  const list = async (query = '') => (await t.as('management').get(`/lobby${query}`)).body as { data: Row[]; meta: { total: number } };
+  let done: string;
+  let later: string;
+  let first: string;
+
+  it('lists every batch of the other system: those to configure on top, then the configured ones with what they follow', async () => {
+    done = (await approvedBatch(t, 'ANNEXURE_1', { name: 'Configured already' })).batchId;
+    await fromThere(done, 'IPP-B-1');
+    const ids = await makeCourse(t);
+    later = await makeBatch(t, ids, 'ANNEXURE_1', { name: 'Waits, later', start_date: '2027-02-01' });
+    first = await makeBatch(t, ids, 'ANNEXURE_1', { name: 'Waits, first' });
+    await fromThere(later, 'IPP-B-2');
+    await fromThere(first, 'IPP-B-3');
+    /* One entered here by hand is not a started course of the other system. */
+    await approvedBatch(t, 'ANNEXURE_1', { name: 'By hand' });
+
+    const all = await list();
+    expect(all.data.map((b) => [b.name, b.state])).toEqual([['Waits, first', 'WAITING'], ['Waits, later', 'WAITING'], ['Configured already', 'CONFIGURED']]);
+    expect(all.meta.total).toBe(3);
+    expect(all.data[1]).toMatchObject({ configured: null, waiting_from: '2027-01-01' });
+    expect(all.data[1]!.needs.length).toBeGreaterThan(0);
+    expect(all.data[2]).toMatchObject({
+      needs: [],
+      configured: { revision: 1, by: 'Test super', annexure_name: 'Annexure 1', fee_per_student: '10000.00', milestones: [{ code: 'M1', invoiced: false }, { code: 'M2', invoiced: false }, { code: 'M3', invoiced: false }] },
+    });
+    expect((await t.as('super').get('/lobby/count')).body.data).toEqual({ waiting: 2, configured: 1 });
+  });
+
+  it('can be shown by state, by name and in pages', async () => {
+    expect((await list('?state=CONFIGURED')).data.map((b) => b.id)).toEqual([done]);
+    expect((await list('?state=WAITING')).data.map((b) => b.id)).toEqual([first, later]);
+    expect((await list('?search=ipp-b-2')).data.map((b) => b.id)).toEqual([later]);
+    expect(await list('?limit=1&page=2')).toMatchObject({ data: [{ id: later }], meta: { total: 3 } });
+    expect((await t.as('super').get('/lobby?state=OTHER')).status).toBe(422);
+  });
+
+  it('a configured batch is read only: its Annexure is not changed by an ordinary edit', async () => {
+    const r = await t.as('super').patch(`/batches/${done}`, { annexure_type_id: two, reason: 'Another Annexure' });
+    expect(r.status).toBe(409);
+    expect(r.body.message).toMatch(/already configured, so these are read only: annexure_type_id/);
+    const waiting = await change(later, {});
+    expect(waiting.status).toBe(409);
+    expect(waiting.body.message).toBe('Only an approved batch can have its terms revised.');
+  });
+});
+
+describe('changing a batch that is already configured', () => {
+  it('needs the permission and a reason, and refuses a change that changes nothing', async () => {
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
+    expect((await change(batchId, { annexure_type_id: two }, 'user')).status).toBe(403);
+    expect((await t.as('super').post(`/batches/${batchId}/revise-terms`, { annexure_type_id: two })).status).toBe(422);
+    const same = await change(batchId, { annexure_type_id: one });
+    expect(same.status).toBe(409);
+    expect(same.body.message).toBe('Nothing to change: the batch already has this configuration.');
+  });
+
+  it('takes another Annexure with its fee; the milestones follow, and the revision says who, why, before and after', async () => {
+    const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
+    /* A mark about the placement of Annexure 1 says nothing about the assessment of Annexure 2. */
+    const m3 = (await milestonesOf(t, batchId))[2]!;
+    await t.as('admin').post(`/batch-milestones/${m3.id}/not-eligible`, { reason: 'Placement not achieved' });
+
+    const without = await change(batchId, { annexure_type_id: two });
+    expect(without.status).toBe(409);
+    expect(without.body.message).toMatch(/No active financial configuration/);
+    expect((await t.as('super').get(`/batches/${batchId}`)).body.data.annexure_name).toBe('Annexure 1');
+
+    const r = await change(batchId, { annexure_type_id: two, fee: fee('11800.00', { fee_includes_gst: true }) });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.message).toBe('Configuration of the batch changed.');
+    expect(r.body.data).toMatchObject({ annexure_name: 'Annexure 2', snapshot: { revision: 2, reason: 'Configured wrongly', terms: { annexure: { code: 'ANNEXURE_2' }, financial: { fee_per_student: '11800.00' } } } });
+    expect(await shares(batchId)).toEqual(['M1 40.00 NOT_DUE', 'M2 30.00 NOT_DUE', 'M3 20.00 NOT_DUE', 'M4 10.00 NOT_DUE']);
+    expect(await fees(courseId)).toEqual([
+      { annexure_type_id: one, fee: '10000.00', effective_from: '2026-11-13', effective_to: null, status: 'ACTIVE' },
+      { annexure_type_id: two, fee: '11800.00', effective_from: '2027-01-01', effective_to: null, status: 'ACTIVE' },
+    ]);
+    const log = (await t.db.query<{ user_name: string; reason: string; before: object; after: object }>("SELECT user_name, reason, before, after FROM audit_logs WHERE action = 'batch.terms_revision' AND record_id = $1", [batchId])).rows;
+    expect(log).toEqual([
+      {
+        user_name: 'Test super', reason: 'Configured wrongly',
+        before: expect.objectContaining({ revision: 1, annexure: 'Annexure 1', financial_config: expect.objectContaining({ fee_per_student: '10000.00' }) }),
+        after: expect.objectContaining({ revision: 2, annexure: 'Annexure 2', financial_config: expect.objectContaining({ fee_per_student: '11800.00' }) }),
+      },
+    ]);
+  });
+
+  it('a new fee is the fee of the course from the start date on; batches already configured keep theirs', async () => {
+    const { batchId, courseId, programId } = await approvedBatch(t, 'ANNEXURE_1');
+    const other = await makeBatch(t, { programId, courseId }, 'ANNEXURE_1');
+    await t.as('super').post(`/batches/${other}/approve`);
+    expect((await change(batchId, { fee: fee('12000.00', { gst_rate: '101' }) })).status).toBe(422);
+    expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
+    expect((await fees(courseId)).map((f) => [f.fee, f.effective_from, f.effective_to, f.status])).toEqual([
+      ['10000.00', '2026-11-13', '2026-12-31', 'ACTIVE'],
+      ['12000.00', '2027-01-01', null, 'ACTIVE'],
+    ]);
+    /* Corrected once more: in force from the same day, so the one before it is switched off. */
+    expect((await change(batchId, { fee: fee('12500.00') })).status).toBe(200);
+    expect((await fees(courseId)).map((f) => [f.fee, f.status])).toEqual([['10000.00', 'ACTIVE'], ['12000.00', 'INACTIVE'], ['12500.00', 'ACTIVE']]);
+    const of = async (id: string) => (await t.as('super').get(`/batches/${id}`)).body.data.snapshot;
+    expect(await of(batchId)).toMatchObject({ revision: 3, terms: { financial: { fee_per_student: '12500.00' } } });
+    expect(await of(other)).toMatchObject({ revision: 1, terms: { financial: { fee_per_student: '10000.00' } } });
+  });
+
+  it('starts the batches that waited for that fee', async () => {
+    const { batchId, courseId, programId } = await approvedBatch(t, 'ANNEXURE_1');
+    const waiting = await makeBatch(t, { programId, courseId }, 'ANNEXURE_2');
+    await t.as('super').post(`/batches/${waiting}/approve`);
+    expect(await milestonesOf(t, waiting)).toHaveLength(0);
+    const r = await change(batchId, { annexure_type_id: two, fee: fee('11800.00', { fee_includes_gst: true }) });
+    expect(r.body.message).toBe('Configuration of the batch changed. 1 waiting batch started its milestones.');
+    expect(await milestonesOf(t, waiting)).toHaveLength(4);
+  });
+
+  it('never touches an issued invoice: the Annexure is fixed while there is one, and a new fee reaches the others only', async () => {
+    const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
+    await makeFinancialConfig(t, courseId, 'ANNEXURE_2');
+    const invoice = await invoiceFirst(batchId);
+    const stored = async () => (await t.db.query('SELECT * FROM invoices WHERE id = $1', [invoice.id])).rows[0];
+    const before = await stored();
+    const locked = await change(batchId, { annexure_type_id: two });
+    expect(locked.status).toBe(409);
+    expect(locked.body.message).toBe('M1 of this batch is already invoiced by Annexure 1. The Annexure can change only after that invoice is cancelled.');
+
+    expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
+    expect(await stored()).toEqual(before);
+    const amounts = async () => {
+      const row = (await t.as('super').get('/invoicing/batches?limit=200')).body.data.find((b: { id: string }) => b.id === batchId);
+      return row.milestones.map((m: { amounts: { taxable: string } | null }) => m.amounts?.taxable ?? 'as invoiced');
+    };
+    /* 30 students: 50% of 10,000 as invoiced; 40% and 10% of 12,000. */
+    expect(await amounts()).toEqual(['as invoiced', '144000.00', '36000.00']);
+
+    /* Cancelled, the Annexure can change. */
+    expect((await t.as('super').post(`/invoices/${invoice.id}/cancel`, { reason: 'Wrong Annexure' })).status).toBe(200);
+    const r = await change(batchId, { annexure_type_id: two });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect((await milestonesOf(t, batchId)).map((m) => m.percentage)).toEqual(['40.00', '30.00', '20.00', '10.00']);
+    expect(await stored()).toMatchObject({ status: 'CANCELLED', taxable_amount: '150000.00' });
+  });
+
+  it('keeps the whole at 100% when payment terms change after an invoice', async () => {
+    const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
+    await invoiceFirst(batchId);
+    const item = (sequence: number, percentage: string, eligibility_type: string, date_method: string, over: object = {}) => ({ sequence, code: `M${sequence}`, name: `Part ${sequence}`, percentage, eligibility_type, eligibility_condition: 'As agreed', date_method, ...over });
+    const terms = async (parts: [string, string, string]) => {
+      const set = await t.as('super').post('/milestone-configs', {
+        annexure_type_id: one, course_id: courseId, name: `Terms ${parts.join('/')}`, effective_from: '2027-01-01',
+        items: [
+          item(1, parts[0], 'COMMENCEMENT', 'START_DATE', { required_verifications: ['COMMENCEMENT'] }),
+          item(2, parts[1], 'COMPLETION_CERTIFICATION', 'END_DATE', { required_verifications: ['COMPLETION', 'CERTIFICATION'] }),
+          item(3, parts[2], 'PLACEMENT', 'DAYS_FROM_END', { date_value: '90', placement_threshold: '75', required_verifications: ['PLACEMENT'] }),
+        ],
+      });
+      expect(set.status, JSON.stringify(set.body)).toBe(201);
+      const on = await t.as('super').post(`/milestone-configs/${set.body.data.id}/activate`, {});
+      expect(on.status, JSON.stringify(on.body)).toBe(200);
+      return set.body.data.id as string;
+    };
+    const wrong = await terms(['30', '50', '20']);
+    const r = await change(batchId, {});
+    expect(r.status).toBe(409);
+    expect(r.body.message).toMatch(/would add up to 120.00%, not 100%/);
+    expect((await t.as('super').post(`/milestone-configs/${wrong}/deactivate`, { reason: 'Does not fit' })).status).toBe(200);
+    await terms(['50', '30', '20']);
+    expect((await change(batchId, {})).status).toBe(200);
+    expect((await milestonesOf(t, batchId)).map((m) => m.percentage)).toEqual(['50.00', '30.00', '20.00']);
+  });
+
+  it('keeps a milestone that has a history when the new Annexure has no place for it, as no receivable any more', async () => {
+    const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_2');
+    await makeFinancialConfig(t, courseId, 'ANNEXURE_1');
+    const m4 = (await milestonesOf(t, batchId))[3]!;
+    expect((await t.as('user').patch(`/batch-milestones/${m4.id}/invoice-quantity`, { quantity: 28, reason: 'Two dropped out' })).status).toBe(200);
+    const r = await change(batchId, { annexure_type_id: one });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(await shares(batchId)).toEqual(['M1 50.00 DUE', 'M2 40.00 NOT_DUE', 'M3 10.00 NOT_DUE', 'M4 10.00 NOT_ELIGIBLE']);
+    expect((await t.as('user').get(`/batch-milestones/${m4.id}/quantity-history`)).body.data).toHaveLength(1);
+    const back = await t.as('admin').post(`/batch-milestones/${m4.id}/eligible-again`, { reason: 'Counted again' });
+    expect(back.status).toBe(409);
+    /* Back to Annexure 2 it has its place again. */
+    expect((await change(batchId, { annexure_type_id: two })).status).toBe(200);
+    expect((await milestonesOf(t, batchId))[3]).toMatchObject({ id: m4.id, percentage: '10.00', status: 'NOT_DUE', invoice_quantity: 28 });
+  });
+});

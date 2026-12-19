@@ -1,5 +1,7 @@
+import Decimal from 'decimal.js';
 import { json, one, rows, type Db } from '../../db/database';
 import type { By } from '../../http/api';
+import { AppError } from '../../http/errors';
 import { audit } from '../../lib/audit';
 import { addDays, today } from '../../lib/dates';
 import { displayDate } from '../../lib/format';
@@ -188,15 +190,43 @@ async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, In
 
 /*
  * A controlled revision of an approved batch's terms (PRD §7.2): a new snapshot from the configurations in force now, with a
- * reason. Milestones without an invoice take the new terms; a milestone with an invoice keeps its own.
+ * reason. Milestones without an invoice take the new terms; a milestone with an invoice keeps its own. Another Annexure (set on
+ * the batch before this) is only possible while no invoice is issued (OPEN_QUESTIONS Q-58).
  */
 export async function reviseTerms(db: Db, batchId: string, who: By, reason: string): Promise<{ revision: number } | { problem: TermsProblem }> {
   const b = await lockBatch(db, batchId);
   if (!b) return { problem: 'NOT_APPROVED' };
-  const last = await one<{ revision: number }>('SELECT max(revision) AS revision FROM batch_financial_snapshots WHERE batch_id = $1', [batchId], db);
-  if (!last?.revision) return { problem: 'NOT_APPROVED' };
+  const last = await one<{ id: string; revision: number; annexure_type_id: string; terms: Terms }>(
+    'SELECT id, revision, annexure_type_id, terms FROM batch_financial_snapshots WHERE batch_id = $1 ORDER BY revision DESC LIMIT 1',
+    [batchId],
+    db,
+  );
+  if (!last) return { problem: 'NOT_APPROVED' };
+  const invoiced = await invoiceSummaries(db, batchId);
+  const current = await rows<{ id: string; sequence: number; code: string; percentage: string; snapshot_id: string; kept: boolean }>(
+    `SELECT m.id, m.sequence, m.code, m.percentage::text, m.snapshot_id,
+            EXISTS (SELECT 1 FROM invoices i WHERE i.milestone_id = m.id) OR EXISTS (SELECT 1 FROM milestone_quantity_changes q WHERE q.milestone_id = m.id) AS kept
+     FROM batch_milestones m WHERE m.batch_id = $1 ORDER BY m.sequence`,
+    [batchId],
+    db,
+  );
+  const otherAnnexure = last.annexure_type_id !== b.annexure_type_id;
+  if (otherAnnexure && invoiced.size) {
+    const codes = current.filter((m) => invoiced.has(m.id)).map((m) => m.code).join(', ');
+    throw AppError.state(`${codes} of this batch ${invoiced.size > 1 ? 'are' : 'is'} already invoiced by ${last.terms.annexure.name}. The Annexure can change only after ${invoiced.size > 1 ? 'those invoices are' : 'that invoice is'} cancelled.`);
+  }
   const r = await resolveTerms(db, b);
   if ('problem' in r) return r;
+  const wanted = new Set(r.terms.milestones.map((m) => m.sequence));
+  const done = new Map(current.filter((m) => invoiced.has(m.id)).map((m) => [m.sequence, m]));
+  if ([...wanted].every((s) => done.has(s))) throw AppError.state('Every invoice of this batch has been issued: nothing is left to change.');
+  const same = await one<{ same: boolean }>('SELECT terms = $2::jsonb AS same FROM batch_financial_snapshots WHERE id = $1', [last.id, json(r.terms)], db);
+  if (same?.same && current.every((m) => invoiced.has(m.id) || !wanted.has(m.sequence) || m.snapshot_id === last.id))
+    throw AppError.state('Nothing to change: the batch already has this configuration.');
+  /* What is invoiced keeps its share, so the others must still make the whole of it. */
+  const total = [...[...done.values()].map((m) => m.percentage), ...r.terms.milestones.filter((m) => !done.has(m.sequence)).map((m) => m.percentage)].reduce((s, p) => s.plus(p), new Decimal(0));
+  if (!total.equals(100))
+    throw AppError.state(`With the invoices already issued the shares would add up to ${total.toFixed(2)}%, not 100%. Cancel those invoices first, or set payment terms that fit them.`);
   const revision = last.revision + 1;
   const snap = (await one<{ id: string }>(
     `INSERT INTO batch_financial_snapshots (batch_id, revision, annexure_type_id, financial_config_id, milestone_config_set_id, terms, reason, created_by)
@@ -204,11 +234,18 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
     [b.id, revision, r.terms.annexure.id, r.terms.financial.config_id, r.terms.milestone_set.id, json(r.terms), reason, who.id],
     db,
   ))!;
-  const invoiced = await invoiceSummaries(db, batchId);
-  const current = await rows<{ id: string; sequence: number }>('SELECT id, sequence FROM batch_milestones WHERE batch_id = $1', [batchId], db);
-  const wanted = new Set(r.terms.milestones.map((m) => m.sequence));
-  for (const m of current)
-    if (!wanted.has(m.sequence) && !invoiced.has(m.id)) await db.query('DELETE FROM batch_milestones WHERE id = $1', [m.id]);
+  for (const m of current) {
+    if (wanted.has(m.sequence) || invoiced.has(m.id)) continue;
+    /* One with a history (a cancelled invoice, a changed count) stays for it, and is never a receivable again. */
+    if (m.kept)
+      await db.query(
+        'UPDATE batch_milestones SET not_eligible = true, not_eligible_reason = $2, not_eligible_at = now(), not_eligible_by = $3, updated_at = now(), updated_by = $3 WHERE id = $1',
+        [m.id, `Not part of the terms of this batch since revision ${revision}`, who.id],
+      );
+    else await db.query('DELETE FROM batch_milestones WHERE id = $1', [m.id]);
+  }
+  /* A Not Eligible mark was about the milestone of then: it goes when another one takes its place. */
+  const before = new Set(otherAnnexure ? [] : last.terms.milestones.map((m) => m.sequence));
   for (const t of r.terms.milestones) {
     const row = current.find((c) => c.sequence === t.sequence);
     if (row && invoiced.has(row.id)) continue;
@@ -217,7 +254,9 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
         `UPDATE batch_milestones SET snapshot_id = $2, code = $3, name = $4, description = $5, percentage = $6, eligibility_type = $7,
            eligibility_condition = $8, date_method = $9, date_value = $10, fixed_date = $11, required_verifications = $12::jsonb,
            required_documents = $13::jsonb, requires_approval = $14, placement_threshold = $15, not_payable_after_days = $16,
-           payment_terms_days = $17, updated_at = now(), updated_by = $18
+           payment_terms_days = $17, updated_at = now(), updated_by = $18${
+             before.has(t.sequence) ? '' : ', not_eligible = false, not_eligible_reason = NULL, not_eligible_at = NULL, not_eligible_by = NULL'
+           }
          WHERE id = $1`,
         [
           row.id, snap.id, t.code, t.name, t.description, t.percentage, t.eligibility_type, t.eligibility_condition, t.date_method,
@@ -233,7 +272,8 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
     entity: 'batch',
     recordId: b.id,
     reason,
-    after: { snapshot_id: snap.id, revision, financial_config: r.terms.financial, milestone_set: r.terms.milestone_set },
+    before: { revision: last.revision, annexure: last.terms.annexure.name, financial_config: last.terms.financial, milestone_set: last.terms.milestone_set },
+    after: { snapshot_id: snap.id, revision, annexure: r.terms.annexure.name, financial_config: r.terms.financial, milestone_set: r.terms.milestone_set },
   });
   await refreshBatch(db, b.id);
   return { revision };

@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { Api, by } from '../../http/api';
+import { can, userOf } from '../../http/auth';
+import { AppError } from '../../http/errors';
 import { created, ok } from '../../http/respond';
-import { hasChange, idParams, isoDate, NO_CHANGE, optionalText, paging, positiveInt, queryFlag, reason, text, uuid } from '../../http/schemas';
+import { amount, flag, hasChange, idParams, isoDate, NO_CHANGE, optionalText, paging, percent, positiveInt, queryFlag, reason, text, uuid } from '../../http/schemas';
 import { batchMilestonesService } from './batch-milestones.service';
 import { followUp } from './start';
 import { batchesService, conflictsService } from './batches.service';
@@ -170,12 +172,33 @@ batchesApi.post(
     auth: 'user',
     can: 'financial_config.activate',
     summary:
-      'A controlled revision of the batch\'s financial terms from the configurations now in force (new snapshot revision, with a reason). Milestones with an invoice keep their terms',
+      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (only while no invoice is issued), or to another fee, which is then the fee of the course from the start date of the batch (needs financial_config.configure). Milestones with an invoice keep their terms',
     params: idParams,
     notFound: 'Batch not found',
-    body: z.object({ reason }).strict(),
+    body: z
+      .object({
+        reason,
+        annexure_type_id: uuid.optional(),
+        fee: z
+          .object({
+            fee_per_student: amount('Per student course fee'),
+            fee_includes_gst: flag('fee_includes_gst').default(false),
+            tax_treatment: z.enum(['TAXABLE', 'EXEMPT', 'NOT_APPLICABLE']).default('TAXABLE'),
+            gst_rate: percent('GST percentage', { allowZero: true }).default('0'),
+            bid_reference: optionalText('Bid reference', 200).optional(),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict(),
   },
-  async (c) => ok(c.res, await batchesService.revise(by(c), c.params.id, c.body.reason), 'Terms revised'),
+  async (c) => {
+    if (c.body.fee && !can(userOf(c.res), 'financial_config.configure')) throw AppError.forbidden();
+    const b = await batchesService.revise(by(c), c.params.id, c.body);
+    /* A new fee of the course may be what other batches waited for. */
+    const more = c.body.fee ? await followUp(by(c)) : '';
+    ok(c.res, b, `Configuration of the batch changed.${more}`);
+  },
 );
 
 batchesApi.get(

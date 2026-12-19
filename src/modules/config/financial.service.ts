@@ -130,6 +130,102 @@ const lockDraft = async (db: Db, id: string) => {
   if (s.status !== 'DRAFT') throw AppError.state('Only a draft can be changed. Create a new version instead.');
 };
 
+async function createIn(tx: Db, who: By, b: FinancialInput) {
+  checkInput(b);
+  await checkRefs(tx, b.course_id, b.annexure_type_id, b.milestone_config_set_id);
+  const version = await nextVersion(tx, b.course_id, b.annexure_type_id);
+  const r = (await one<{ id: string }>(
+    `INSERT INTO course_financial_configs (course_id, annexure_type_id, version, fee_per_student, fee_includes_gst, pricing_method,
+       billing_units, tax_treatment, gst_rate, milestone_config_set_id, bid_reference, effective_from, effective_to, notes, created_by, updated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15) RETURNING id`,
+    [
+      b.course_id, b.annexure_type_id, version, b.fee_per_student, b.fee_includes_gst, b.pricing_method, b.billing_units ?? null,
+      b.tax_treatment, b.gst_rate, b.milestone_config_set_id ?? null, b.bid_reference ?? null, b.effective_from, b.effective_to ?? null,
+      b.notes ?? null, who.id,
+    ],
+    tx,
+  ))!;
+  const f = await getFinancial(r.id, tx);
+  await audit(tx, who, { action: 'financial_config.create', entity: 'financial_config', recordId: r.id, after: f });
+  return f;
+}
+
+async function activateIn(tx: Db, who: By, id: string, supersede: boolean) {
+  await lockDraft(tx, id);
+  const f = await getFinancial(id, tx);
+  /* Locked: two versions activated at the same moment are checked against each other, one after the other. */
+  const course = await one<{ is_active: boolean }>('SELECT is_active FROM courses WHERE id = $1 FOR UPDATE', [f.course_id], tx);
+  if (!course?.is_active) throw AppError.state('The course is switched off.');
+  if (f.milestone_config_set_id) {
+    const s = await one<{ status: string }>('SELECT status FROM milestone_config_sets WHERE id = $1', [f.milestone_config_set_id], tx);
+    if (s?.status !== 'ACTIVE') throw AppError.state('The chosen milestone configuration is not active.');
+  }
+  const others = await rows<{ id: string; version: number; effective_from: string; effective_to: string | null }>(
+    `SELECT id, version, effective_from, effective_to FROM course_financial_configs
+     WHERE course_id = $1 AND annexure_type_id = $2 AND status = 'ACTIVE' AND id <> $3 FOR UPDATE`,
+    [f.course_id, f.annexure_type_id, id],
+    tx,
+  );
+  for (const o of others.filter((x) => overlaps({ from: x.effective_from, to: x.effective_to }, { from: f.effective_from, to: f.effective_to }))) {
+    if (!supersede || o.effective_from >= f.effective_from)
+      throw overlapError(o, f.effective_from);
+    const closeOn = dayBefore(f.effective_from);
+    await tx.query('UPDATE course_financial_configs SET effective_to = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [o.id, closeOn, who.id]);
+    await audit(tx, who, {
+      action: 'financial_config.superseded',
+      entity: 'financial_config',
+      recordId: o.id,
+      before: { effective_to: o.effective_to },
+      after: { effective_to: closeOn, superseded_by: id },
+    });
+  }
+  await tx.query(
+    "UPDATE course_financial_configs SET status = 'ACTIVE', activated_at = now(), activated_by = $2, updated_at = now(), updated_by = $2 WHERE id = $1",
+    [id, who.id],
+  );
+  await audit(tx, who, { action: 'financial_config.activate', entity: 'financial_config', recordId: id, before: { status: 'DRAFT' }, after: { status: 'ACTIVE' } });
+  return getFinancial(id, tx);
+}
+
+async function deactivateIn(tx: Db, who: By, id: string, reason: string) {
+  const s = await one<{ status: string }>('SELECT status FROM course_financial_configs WHERE id = $1 FOR UPDATE', [id], tx);
+  if (!s) throw AppError.notFound('Financial configuration not found');
+  if (s.status !== 'ACTIVE') throw AppError.state('Only an active configuration can be deactivated.');
+  await tx.query("UPDATE course_financial_configs SET status = 'INACTIVE', updated_at = now(), updated_by = $2 WHERE id = $1", [id, who.id]);
+  await audit(tx, who, { action: 'financial_config.deactivate', entity: 'financial_config', recordId: id, reason, before: { status: 'ACTIVE' }, after: { status: 'INACTIVE' } });
+  return getFinancial(id, tx);
+}
+
+export type FeeInput = Pick<FinancialInput, 'fee_per_student' | 'fee_includes_gst' | 'tax_treatment' | 'gst_rate' | 'bid_reference'>;
+
+/*
+ * Another fee of a course under an Annexure from a day on, in force at once: a new version, for the rest as the one in force on
+ * that day, whose place it takes. One that starts later stays as it is.
+ */
+export async function replaceFee(tx: Db, who: By, of: { course_id: string; annexure_type_id: string; from: string }, fee: FeeInput, reason: string) {
+  await tx.query('SELECT 1 FROM courses WHERE id = $1 FOR UPDATE', [of.course_id]);
+  const active = await rows<FinancialRow>(
+    `${SELECT} WHERE f.course_id = $1 AND f.annexure_type_id = $2 AND f.status = 'ACTIVE' AND coalesce(f.effective_to, 'infinity') >= $3::date ORDER BY f.effective_from`,
+    [of.course_id, of.annexure_type_id, of.from],
+    tx,
+  );
+  const now = active.find((f) => f.effective_from <= of.from);
+  const later = active.find((f) => f.effective_from > of.from);
+  if (now?.effective_from === of.from) await deactivateIn(tx, who, now.id, reason);
+  const draft = await createIn(tx, who, {
+    ...fee,
+    course_id: of.course_id,
+    annexure_type_id: of.annexure_type_id,
+    pricing_method: (now?.pricing_method as FinancialInput['pricing_method'] | undefined) ?? 'PER_CANDIDATE',
+    billing_units: now?.billing_units ?? null,
+    milestone_config_set_id: now?.milestone_config_set_id ?? null,
+    effective_from: of.from,
+    effective_to: now ? now.effective_to : later ? dayBefore(later.effective_from) : null,
+    notes: reason,
+  });
+  return activateIn(tx, who, draft.id, true);
+}
+
 export const financialConfigService = {
   async list(q: { course_id?: string; program_id?: string; annexure_type_id?: string; status?: string }) {
     const where: string[] = [];
@@ -148,27 +244,8 @@ export const financialConfigService = {
 
   get: (id: string) => getFinancial(id),
 
-  create(who: By, b: FinancialInput) {
-    checkInput(b);
-    return transaction(async (tx) => {
-      await checkRefs(tx, b.course_id, b.annexure_type_id, b.milestone_config_set_id);
-      const version = await nextVersion(tx, b.course_id, b.annexure_type_id);
-      const r = (await one<{ id: string }>(
-        `INSERT INTO course_financial_configs (course_id, annexure_type_id, version, fee_per_student, fee_includes_gst, pricing_method,
-           billing_units, tax_treatment, gst_rate, milestone_config_set_id, bid_reference, effective_from, effective_to, notes, created_by, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15) RETURNING id`,
-        [
-          b.course_id, b.annexure_type_id, version, b.fee_per_student, b.fee_includes_gst, b.pricing_method, b.billing_units ?? null,
-          b.tax_treatment, b.gst_rate, b.milestone_config_set_id ?? null, b.bid_reference ?? null, b.effective_from, b.effective_to ?? null,
-          b.notes ?? null, who.id,
-        ],
-        tx,
-      ))!;
-      const f = await getFinancial(r.id, tx);
-      await audit(tx, who, { action: 'financial_config.create', entity: 'financial_config', recordId: r.id, after: f });
-      return f;
-    });
-  },
+  create: (who: By, b: FinancialInput) => transaction((tx) => createIn(tx, who, b)),
+
 
   update(who: By, id: string, b: Omit<FinancialInput, 'course_id' | 'annexure_type_id'>) {
     checkInput(b);
@@ -193,55 +270,11 @@ export const financialConfigService = {
     });
   },
 
-  activate(who: By, id: string, supersede: boolean) {
-    return transaction(async (tx) => {
-      await lockDraft(tx, id);
-      const f = await getFinancial(id, tx);
-      /* Locked: two versions activated at the same moment are checked against each other, one after the other. */
-      const course = await one<{ is_active: boolean }>('SELECT is_active FROM courses WHERE id = $1 FOR UPDATE', [f.course_id], tx);
-      if (!course?.is_active) throw AppError.state('The course is switched off.');
-      if (f.milestone_config_set_id) {
-        const s = await one<{ status: string }>('SELECT status FROM milestone_config_sets WHERE id = $1', [f.milestone_config_set_id], tx);
-        if (s?.status !== 'ACTIVE') throw AppError.state('The chosen milestone configuration is not active.');
-      }
-      const others = await rows<{ id: string; version: number; effective_from: string; effective_to: string | null }>(
-        `SELECT id, version, effective_from, effective_to FROM course_financial_configs
-         WHERE course_id = $1 AND annexure_type_id = $2 AND status = 'ACTIVE' AND id <> $3 FOR UPDATE`,
-        [f.course_id, f.annexure_type_id, id],
-        tx,
-      );
-      for (const o of others.filter((x) => overlaps({ from: x.effective_from, to: x.effective_to }, { from: f.effective_from, to: f.effective_to }))) {
-        if (!supersede || o.effective_from >= f.effective_from)
-          throw overlapError(o, f.effective_from);
-        const closeOn = dayBefore(f.effective_from);
-        await tx.query('UPDATE course_financial_configs SET effective_to = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [o.id, closeOn, who.id]);
-        await audit(tx, who, {
-          action: 'financial_config.superseded',
-          entity: 'financial_config',
-          recordId: o.id,
-          before: { effective_to: o.effective_to },
-          after: { effective_to: closeOn, superseded_by: id },
-        });
-      }
-      await tx.query(
-        "UPDATE course_financial_configs SET status = 'ACTIVE', activated_at = now(), activated_by = $2, updated_at = now(), updated_by = $2 WHERE id = $1",
-        [id, who.id],
-      );
-      await audit(tx, who, { action: 'financial_config.activate', entity: 'financial_config', recordId: id, before: { status: 'DRAFT' }, after: { status: 'ACTIVE' } });
-      return getFinancial(id, tx);
-    });
-  },
+  activate: (who: By, id: string, supersede: boolean) => transaction((tx) => activateIn(tx, who, id, supersede)),
 
-  deactivate(who: By, id: string, reason: string) {
-    return transaction(async (tx) => {
-      const s = await one<{ status: string }>('SELECT status FROM course_financial_configs WHERE id = $1 FOR UPDATE', [id], tx);
-      if (!s) throw AppError.notFound('Financial configuration not found');
-      if (s.status !== 'ACTIVE') throw AppError.state('Only an active configuration can be deactivated.');
-      await tx.query("UPDATE course_financial_configs SET status = 'INACTIVE', updated_at = now(), updated_by = $2 WHERE id = $1", [id, who.id]);
-      await audit(tx, who, { action: 'financial_config.deactivate', entity: 'financial_config', recordId: id, reason, before: { status: 'ACTIVE' }, after: { status: 'INACTIVE' } });
-      return getFinancial(id, tx);
-    });
-  },
+
+  deactivate: (who: By, id: string, reason: string) => transaction((tx) => deactivateIn(tx, who, id, reason)),
+
 
   newVersion(who: By, id: string) {
     return transaction(async (tx) => {

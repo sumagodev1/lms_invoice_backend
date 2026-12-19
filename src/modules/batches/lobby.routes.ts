@@ -3,20 +3,30 @@ import { Api, by } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { ok } from '../../http/respond';
-import { idParams, optionalText, text, uuid } from '../../http/schemas';
+import { idParams, optionalText, paging, text, uuid } from '../../http/schemas';
 import { lobbyService } from './lobby.service';
 import { followUp } from './start';
 
-/* Batches that have arrived or are approved, and wait for something before their invoicing starts. */
+/* The started batches: those that wait for something before their invoicing starts, and those already configured. */
 export const lobbyApi = new Api('Lobby');
 
 lobbyApi.get(
   '/lobby',
-  { auth: 'user', can: 'batches.view', summary: 'The batches waiting for their configuration, with what each still needs' },
-  async (c) => ok(c.res, await lobbyService.list()),
+  {
+    auth: 'user',
+    can: 'batches.view',
+    summary: 'The started batches: first those waiting for their configuration, with what each still needs, then those of the other system whose invoicing is already configured, with what it follows',
+    query: z
+      .object({ ...paging, state: z.enum(['WAITING', 'CONFIGURED']).optional(), search: z.string().trim().max(100).optional(), centre_id: uuid.optional() })
+      .strict(),
+  },
+  async (c) => {
+    const r = await lobbyService.list(c.query);
+    ok(c.res, r.data, undefined, r.meta);
+  },
 );
 
-lobbyApi.get('/lobby/count', { auth: 'user', can: 'batches.view', summary: 'How many batches wait in the lobby' }, async (c) =>
+lobbyApi.get('/lobby/count', { auth: 'user', can: 'batches.view', summary: 'How many started batches wait for their configuration, and how many have it' }, async (c) =>
   ok(c.res, await lobbyService.count()),
 );
 

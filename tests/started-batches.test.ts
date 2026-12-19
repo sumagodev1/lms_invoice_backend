@@ -83,7 +83,7 @@ interface Waiting {
   needs: { code: string; text: string }[];
   suggestions: { id: string }[];
 }
-const lobby = async () => (await t.as('super').get('/lobby')).body.data as Waiting[];
+const lobby = async () => (await t.as('super').get('/lobby?state=WAITING&limit=200')).body.data as Waiting[];
 const inLobby = async (name: string) => (await lobby()).find((b) => b.name === name);
 const byName = async (name: string) => (await t.db.query<{ id: string; status: string; course_id: string | null; end_date: string }>('SELECT * FROM batches WHERE name = $1', [name])).rows[0]!;
 const told = async (batchId: string) =>
@@ -96,7 +96,7 @@ describe('a batch that has started in IPP', () => {
     const b = (await inLobby('IPP batch 1'))!;
     expect(b).toMatchObject({ external_code: 'IPP-B-0001', centre_name: 'Sample Centre', district_name: 'Sample District', batch_quantity: 30, approved_quantity: 28, start_date: '2027-01-01', end_date: '2027-03-31', course_name: 'Course of IPP 1', program_name: 'Internship Program' });
     expect(b.needs.map((n) => n.code)).toEqual(['ANNEXURE']);
-    expect((await t.as('super').get('/lobby/count')).body.data).toEqual({ waiting: 1 });
+    expect((await t.as('super').get('/lobby/count')).body.data).toEqual({ waiting: 1, configured: 0 });
     expect((await t.as('super').get('/centres')).body.data).toEqual([expect.objectContaining({ name: 'Sample Centre', code: 'NC-1', district_name: 'Sample District', source: 'API', batches: 1 })]);
     const n = await told(b.id);
     expect(n).toEqual([expect.objectContaining({ kind: 'BATCH_WAITING', title: 'IPP batch 1 has started and waits in the lobby' })]);
@@ -112,6 +112,8 @@ describe('a batch that has started in IPP', () => {
     const r = await t.as('super').post(`/financial-configs/${draft.body.data.id}/activate`, {});
     expect(r.body.message).toBe('Configuration activated. 1 waiting batch started its milestones.');
     expect(await inLobby('IPP batch 1')).toBeUndefined();
+    /* From then on it is listed as configured, by the system. */
+    expect((await t.as('super').get('/lobby?state=CONFIGURED')).body.data).toEqual([expect.objectContaining({ id: b.id, state: 'CONFIGURED', needs: [], external_code: 'IPP-B-0001' })]);
     const m = await milestonesOf(t, b.id);
     expect(m.map((x) => [x.code, x.percentage, x.expected_date, x.invoice_quantity])).toEqual([['M1', '50.00', '2027-01-01', 28], ['M2', '40.00', '2027-03-31', 28], ['M3', '10.00', '2027-06-29', 28]]);
     expect((await told(b.id)).map((n) => n.kind)).toEqual(['BATCH_STARTED']);

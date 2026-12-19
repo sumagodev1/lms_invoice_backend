@@ -2,6 +2,7 @@ import { database, json, one, rows, transaction, type Db } from '../../db/databa
 import { workflowOf } from '../../domain/invoicing';
 import { neededKinds } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
+import { replaceFee, type FeeInput } from '../config/financial.service';
 import { refreshCounts } from '../invoices/invoices.service';
 import { annexureOfCourse } from './start';
 import { centreFromSql, endFromSql, studentsFromSql } from './source-system';
@@ -312,7 +313,11 @@ export const batchesService = {
         if (status === 'APPROVED') {
           const locked = fields.filter((f) => !AFTER_APPROVAL.includes(f));
           if (locked.length)
-            throw AppError.state(`After approval these cannot change: ${locked.join(', ')}. Program, course, Annexure and the original quantity are part of the financial terms.`);
+            throw AppError.state(
+              before.snapshot_revision
+                ? `The invoicing of this batch is already configured, so these are read only: ${locked.join(', ')}. Use Change configuration for its Annexure and fee.`
+                : `After approval these cannot change: ${locked.join(', ')}. Program, course, Annexure and the original quantity are part of the financial terms.`,
+            );
           if (!reason) throw AppError.validation([{ field: 'body.reason', message: 'Give a reason for changing an approved batch' }]);
         }
         const next = {
@@ -415,10 +420,27 @@ export const batchesService = {
     });
   },
 
-  revise(who: By, id: string, reason: string) {
+  /*
+   * Changes the configuration of a batch whose invoicing is already configured (PRD §7.2, OPEN_QUESTIONS Q-58): to another
+   * Annexure, to another fee (which is the fee of its course from its start date on), or to what is in force now.
+   */
+  revise(who: By, id: string, { reason, annexure_type_id, fee }: { reason: string; annexure_type_id?: string; fee?: FeeInput }) {
     return transaction(async (tx) => {
       const status = await lock(tx, id);
       if (status !== 'APPROVED') throw AppError.state('Only an approved batch can have its terms revised.');
+      const b = await getBatchRow(id, tx);
+      if (!b.snapshot_revision) throw AppError.state('The invoicing of this batch is not configured yet. Configure it in Started Courses.');
+      const annexure = annexure_type_id ?? b.annexure_type_id!;
+      if (annexure !== b.annexure_type_id) {
+        const errors: { field: string; message: string }[] = [];
+        await checkRefs(tx, { annexure_type_id: annexure }, errors);
+        if (errors.length) throw AppError.validation(errors);
+        await tx.query(
+          `UPDATE batches SET annexure_type_id = $2, field_sources = field_sources || '{"annexure_type_id": "MANUAL"}'::jsonb, updated_at = now(), updated_by = $3 WHERE id = $1`,
+          [id, annexure, who.id],
+        );
+      }
+      if (fee) await replaceFee(tx, who, { course_id: b.course_id!, annexure_type_id: annexure, from: b.start_date! }, fee, reason);
       const r = await reviseTerms(tx, id, who, reason);
       if ('problem' in r) throw AppError.state(PROBLEM_TEXT[r.problem]);
       return getBatch(id, tx);
