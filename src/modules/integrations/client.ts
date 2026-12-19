@@ -105,7 +105,7 @@ export async function fetchRecords(c: ApiConfigRow): Promise<{ httpStatus: numbe
   if (length > MAX_BYTES) throw new ApiCallError('The API answer is too large', res.status);
   const body = await res.text();
   if (body.length > MAX_BYTES) throw new ApiCallError('The API answer is too large', res.status);
-  if (!res.ok) throw new ApiCallError(`The API answered with HTTP ${res.status}`, res.status);
+  if (!res.ok) throw new ApiCallError(`The API answered with HTTP ${res.status}${res.status === 401 || res.status === 403 ? ': it does not accept the token or key' : res.status === 404 ? ': the address is not known there' : ''}`, res.status);
   let data: unknown;
   try {
     data = JSON.parse(body);

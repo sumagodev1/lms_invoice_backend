@@ -188,7 +188,7 @@ describe('synchronization', () => {
     expect(messages).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/^EXT-3\|skipped\|The same third-party id appears more than once/),
-        expect.stringMatching(/^#3\|skipped\|The record has no third-party id/),
+        expect.stringMatching(/^#3\|skipped\|The record has no value in "[^"]+", the field entered as the batch id/),
         expect.stringMatching(/^EXT-4\|warning\|start_date "2027-13-45" is not a date/),
         expect.stringMatching(/^EXT-4\|warning\|Course "NOPE" not found/),
       ]),

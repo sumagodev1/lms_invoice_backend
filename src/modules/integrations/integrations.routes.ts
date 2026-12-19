@@ -42,7 +42,7 @@ const body = z
     if (v.auth_type === 'API_KEY_HEADER' && !v.auth_header_name)
       ctx.addIssue({ code: 'custom', path: ['auth_header_name'], message: 'Enter the header that carries the API key' });
     if (v.is_enabled && !v.field_mapping.external_id)
-      ctx.addIssue({ code: 'custom', path: ['field_mapping', 'external_id'], message: 'Map the third-party id before switching the sync on' });
+      ctx.addIssue({ code: 'custom', path: ['field_mapping', 'external_id'], message: 'Enter the name of the field that identifies a batch in the answer, for IPP: id' });
     if (v.auto_start && !v.field_mapping.started_at)
       ctx.addIssue({ code: 'custom', path: ['field_mapping', 'started_at'], message: 'Map the moment a batch started: only started batches go on by themselves' });
   });

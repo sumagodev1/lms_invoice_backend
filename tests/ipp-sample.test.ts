@@ -16,6 +16,7 @@ let t: TestContext;
 let server: http.Server;
 let configId: string;
 const asked: string[] = [];
+let answer = SAMPLE;
 
 beforeAll(async () => {
   t = await createTestContext();
@@ -24,7 +25,7 @@ beforeAll(async () => {
     asked.push(`${req.method} ${req.url}`);
     const ok = req.headers.authorization === `Bearer ${KEY}`;
     res.writeHead(ok ? 200 : 401, { 'Content-Type': 'application/json' });
-    res.end(ok ? SAMPLE : '{"success":false,"status":401,"data":null}');
+    res.end(ok ? answer : '{"success":false,"status":401,"data":null}');
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const r = await t.as('super').post('/api-configs', {
@@ -98,4 +99,49 @@ it('a batch that had ended before it was first seen does not wait for its end', 
   /* The one that runs does wait for it. */
   const twelve = (await list()).find((b) => b.name === 'Sample Batch 12')!;
   expect((await milestonesOf(t, twelve.id))[1]!.blockers).toContain('The batch has not ended in IPP yet');
+});
+
+/*
+ * What the first answer of the running test system of IPP had beyond the sample (2026-12-19), with made-up names: started batches
+ * without dates, one end before the planned day, a start still to come, and two courses of one name.
+ */
+it('takes over what the running system sends beside the sample', async () => {
+  const one = (JSON.parse(SAMPLE) as { data: Record<string, unknown>[] }).data[1]!;
+  const row = (n: number, over: object) => ({ ...one, id: `00000000-0000-4000-8000-00000000010${n}`, code: `IPP-B-010${n}`, name: `Made-up Batch ${n}`, ...over });
+  const php = (id: string, code: string) => ({ id, code, name: 'PHP' });
+  answer = JSON.stringify({
+    success: true,
+    data: [
+      row(1, { status: 'END_DUE', start_date: null, end_date: null }),
+      row(2, { status: 'ENDED', course: php('php-a', 'T13'), start_date: '2026-12-14', end_date: '2027-04-11', ended_at: '2026-12-14T05:26:00.000Z' }),
+      row(3, { course: php('php-b', 'T16') }),
+      row(4, { status: 'SCHEDULED', start_date: '2026-12-23', started_at: '2026-12-14T10:53:55.198Z' }),
+    ],
+  });
+  expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 4, skipped: 0, errors: [] });
+  const [none, early, second, later] = await Promise.all([1, 2, 3, 4].map(async (n) => (await list()).find((b) => b.name === `Made-up Batch ${n}`)!));
+  expect(none).toMatchObject({ state: 'WAITING', needs: [{ code: 'VALUES', text: 'Enter the start date, end date of the batch' }] });
+  expect(second).toMatchObject({ state: 'WAITING', needs: [{ code: 'COURSE', text: 'Confirm which course "PHP" is here' }] });
+  expect(later).toMatchObject({ state: 'CONFIGURED', start_date: '2026-12-23' });
+  expect((await milestonesOf(t, later!.id))[0]).toMatchObject({ expected_date: '2026-12-23', status: 'UPCOMING' });
+  /* Ended early: the end date IPP gives counts, not the moment of the end (OPEN_QUESTIONS Q-60). */
+  await makeFinancialConfig(t, early!.course_id, 'ANNEXURE_1');
+  expect((await milestonesOf(t, early!.id)).map((m) => [m.code, m.expected_date])).toEqual([['M1', '2026-12-14'], ['M2', '2027-04-11'], ['M3', '2027-07-10']]);
+});
+
+it('says what is wrong when the batch id names a value or the token is not accepted', async () => {
+  const c = (await t.as('super').get(`/api-configs/${configId}`)).body.data;
+  const body = (over: object) => {
+    const { name, base_url, endpoint, http_method, auth_type, request_params, records_path, field_mapping, date_format, sync_frequency_minutes, timeout_ms, auto_start, is_enabled } = c;
+    return { name, base_url, endpoint, http_method, auth_type, request_params, records_path, field_mapping, date_format, sync_frequency_minutes, timeout_ms, auto_start, is_enabled, ...over };
+  };
+  const save = async (over: object) => t.as('super').put(`/api-configs/${configId}`, body(over));
+  expect((await save({ field_mapping: { ...c.field_mapping, external_id: 'IPP-B-0012' } })).status).toBe(200);
+  expect((await sync()).errors[0]).toMatchObject({ level: 'skipped', message: 'The record has no value in "IPP-B-0012", the field entered as the batch id' });
+  const { external_id: _id, ...without } = c.field_mapping;
+  const r = await save({ field_mapping: without });
+  expect(r.status).toBe(422);
+  expect(JSON.stringify(r.body)).toContain('Enter the name of the field that identifies a batch in the answer, for IPP: id');
+  expect((await save({ credentials: { token: 'another' } })).status).toBe(200);
+  expect((await t.as('super').post(`/api-configs/${configId}/test`)).body.data).toMatchObject({ ok: false, http_status: 401, error: 'The API answered with HTTP 401: it does not accept the token or key' });
 });

@@ -92,7 +92,7 @@ async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, wa
     return p ? pathValue(record, p) : undefined;
   };
   const id = raw('external_id');
-  if (!present(id) || (typeof id !== 'string' && typeof id !== 'number')) throw new Skip('The record has no third-party id');
+  if (!present(id) || (typeof id !== 'string' && typeof id !== 'number')) throw new Skip(`The record has no value in "${c.field_mapping.external_id}", the field entered as the batch id`);
   const external_id = str(id);
   if (external_id.length > 120) throw new Skip('The third-party id is longer than 120 characters');
   const values: Incoming['values'] = {};
@@ -615,7 +615,7 @@ export async function syncConfiguration(configId: string, trigger: 'MANUAL' | 'S
     [configId],
   );
   if (!c) throw AppError.notFound('API configuration not found');
-  if (!c.field_mapping.external_id) throw AppError.state('Map the third-party id (external_id) before synchronizing.');
+  if (!c.field_mapping.external_id) throw AppError.state('Enter "Batch id in the API" first: the name of the field that identifies a batch in the answer, for IPP: id.');
   if (trigger === 'SCHEDULED' && !c.is_enabled) throw AppError.state('This API configuration is switched off.');
   const r = await withJobLock(database(), `api-sync:${configId}`, Math.ceil(c.timeout_ms / 1000) + 600, () => run(c, trigger, who));
   if (!r.ran) throw AppError.conflict('A synchronization of this configuration is already running.');
