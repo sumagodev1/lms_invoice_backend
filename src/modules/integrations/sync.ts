@@ -15,7 +15,9 @@ import { centreFromThere } from '../masters/centres.service';
 import { parseDate } from '../../lib/dates';
 import { displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
-import { ApiCallError, fetchRecords, pathValue, type ApiConfigRow, type Mappable } from './client';
+import { ApiCallError, fetchRecords, type ApiConfigRow } from './client';
+import { pathValue, type Mappable } from './fields';
+import type { Recognised } from './recognise';
 
 /*
  * Batch synchronization (PRD §4.1–4.6). Each record of the API answer is matched to a SARTHI batch by its third-party id (or,
@@ -524,8 +526,25 @@ export interface SyncResult {
 
 const MAX_LOG_ENTRIES = 500;
 
-async function run(c: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', who: By | null): Promise<SyncResult> {
+/* What was recognised in an answer becomes the setting of the connection, unless somebody entered a batch id meanwhile. */
+export const keepRecognised = (who: By | null, c: ApiConfigRow, r: Recognised) =>
+  database().transaction(async (tx) => {
+    const kept = await one(
+      `UPDATE api_configurations SET records_path = $2, field_mapping = $3::jsonb, date_format = $4, updated_at = now()
+       WHERE id = $1 AND deleted_at IS NULL AND field_mapping->>'external_id' IS NULL RETURNING id`,
+      [c.id, r.records_path, json(r.field_mapping), r.date_format],
+      tx,
+    );
+    if (!kept) return;
+    await audit(tx, who, {
+      action: 'api_config.recognise', entity: 'api_configuration', recordId: c.id,
+      before: { records_path: c.records_path, field_mapping: c.field_mapping, date_format: c.date_format }, after: { ...r }, reason: 'Recognised from the answer of the API',
+    });
+  });
+
+async function run(connection: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', who: By | null): Promise<SyncResult> {
   const db = database();
+  let c = connection;
   const log = (await one<{ id: string }>(
     'INSERT INTO api_sync_logs (configuration_id, trigger, triggered_by) VALUES ($1, $2, $3) RETURNING id',
     [c.id, trigger, who?.id ?? null],
@@ -545,7 +564,13 @@ async function run(c: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', who: By | n
   };
   const note = (e: LogEntry) => result.errors.length < MAX_LOG_ENTRIES && result.errors.push(e);
   try {
-    const { records } = await fetchRecords(c);
+    const { records, recognised } = await fetchRecords(c);
+    if (recognised) {
+      await keepRecognised(who, c, recognised);
+      c = { ...c, ...recognised };
+      if (c.auto_start && !c.field_mapping.started_at)
+        note({ record: 'All', level: 'warning', message: 'No field of the answer was recognised as the moment a batch started, so no batch goes on by itself. Enter it on the connection under "More settings"' });
+    }
     result.records_received = records.length;
     const seen = new Set<string>();
     for (const [i, record] of records.entries()) {
@@ -615,7 +640,6 @@ export async function syncConfiguration(configId: string, trigger: 'MANUAL' | 'S
     [configId],
   );
   if (!c) throw AppError.notFound('API configuration not found');
-  if (!c.field_mapping.external_id) throw AppError.state('Enter "Batch id in the API" first: the name of the field that identifies a batch in the answer, for IPP: id.');
   if (trigger === 'SCHEDULED' && !c.is_enabled) throw AppError.state('This API configuration is switched off.');
   const r = await withJobLock(database(), `api-sync:${configId}`, Math.ceil(c.timeout_ms / 1000) + 600, () => run(c, trigger, who));
   if (!r.ran) throw AppError.conflict('A synchronization of this configuration is already running.');

@@ -7,8 +7,8 @@ import { setToday } from '../src/lib/dates';
 import { annexureId, createTestContext, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
 
 /*
- * The sample answer of the IPP endpoint as its developers gave it (2026-12-19), with the field mapping the panel proposes for
- * IPP: one batch that had already ended when it was first seen, one that runs.
+ * The sample answer of the IPP endpoint as its developers gave it (2026-12-19). Only the address and the token are entered, the
+ * fields are recognised from the answer: one batch that had already ended when it was first seen, one that runs.
  */
 const SAMPLE = readFileSync(join(__dirname, 'fixtures', 'ipp-sample.json'), 'utf8');
 const KEY = 'test-only-key-0123456789-0123456789';
@@ -30,13 +30,7 @@ beforeAll(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const r = await t.as('super').post('/api-configs', {
     name: 'IPP', base_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, endpoint: '/api/v1/ipp/integrations/invoicing/batches',
-    request_params: { started_from: '2026-09-01' }, auth_type: 'BEARER', credentials: { token: KEY }, records_path: 'data', sync_frequency_minutes: 1, auto_start: true, is_enabled: true,
-    field_mapping: {
-      external_id: 'id', batch_code: 'code', name: 'name', program_code: 'program.code', program_name: 'program.name',
-      course_external_id: 'course.id', course_code: 'course.code', course_name: 'course.name',
-      centre_external_id: 'centre.id', centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name',
-      batch_quantity: 'size', approved_quantity: 'students', start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
-    },
+    request_params: { started_from: '2026-09-01' }, auth_type: 'BEARER', credentials: { token: KEY }, sync_frequency_minutes: 1, auto_start: true, is_enabled: true,
   });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   configId = r.body.data.id;
@@ -56,6 +50,14 @@ interface Row {
 const list = async () => (await t.as('super').get('/lobby')).body.data as Row[];
 const sync = async () => (await t.as('super').post(`/api-configs/${configId}/sync`)).body.data;
 
+/* What was agreed with IPP (docs/IPP_REQUIREMENT_STARTED_BATCHES.md, section 8). */
+const AGREED = {
+  external_id: 'id', batch_code: 'code', name: 'name', program_code: 'program.code', program_name: 'program.name', course_external_id: 'course.id', course_code: 'course.code', course_name: 'course.name',
+  centre_external_id: 'centre.id', centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name', batch_quantity: 'size', approved_quantity: 'students',
+  start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
+};
+const connection = async () => (await t.as('super').get(`/api-configs/${configId}`)).body.data;
+
 it('is read without a warning: both batches wait for their configuration, with centre, dates and students', async () => {
   expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 2, skipped: 0, errors: [] });
   expect(asked.at(-1)).toBe('GET /api/v1/ipp/integrations/invoicing/batches?started_from=2026-09-01');
@@ -71,6 +73,10 @@ it('is read without a warning: both batches wait for their configuration, with c
     }),
   ]);
   for (const b of await list()) expect(b.needs.map((n) => n.code)).toEqual(['ANNEXURE']);
+  /* Recognised by itself, kept on the connection and in its history. */
+  expect(await connection()).toMatchObject({ records_path: 'data', field_mapping: AGREED, date_format: 'YYYY-MM-DD' });
+  const log = await t.db.query<{ after: object }>("SELECT after FROM audit_logs WHERE action = 'api_config.recognise'");
+  expect(log.rows).toEqual([{ after: { records_path: 'data', field_mapping: AGREED, date_format: 'YYYY-MM-DD' } }]);
 });
 
 it('a batch once configured is read only in the list; the one left is still to configure', async () => {
@@ -139,9 +145,11 @@ it('says what is wrong when the batch id names a value or the token is not accep
   expect((await save({ field_mapping: { ...c.field_mapping, external_id: 'IPP-B-0012' } })).status).toBe(200);
   expect((await sync()).errors[0]).toMatchObject({ level: 'skipped', message: 'The record has no value in "IPP-B-0012", the field entered as the batch id' });
   const { external_id: _id, ...without } = c.field_mapping;
-  const r = await save({ field_mapping: without });
-  expect(r.status).toBe(422);
-  expect(JSON.stringify(r.body)).toContain('Enter the name of the field that identifies a batch in the answer, for IPP: id');
+  /* Emptied, it is recognised again; a test does it too, and shows the fullest record. */
+  expect((await save({ field_mapping: without, records_path: '' })).status).toBe(200);
+  const tested = (await t.as('super').post(`/api-configs/${configId}/test`)).body.data;
+  expect(tested).toMatchObject({ ok: true, records_found: 4, recognised: true, mapped_preview: { external_id: '00000000-0000-4000-8000-000000000102', end_date: '2027-04-11' } });
+  expect((await connection()).field_mapping).toEqual(AGREED);
   expect((await save({ credentials: { token: 'another' } })).status).toBe(200);
   expect((await t.as('super').post(`/api-configs/${configId}/test`)).body.data).toMatchObject({ ok: false, http_status: 401, error: 'The API answered with HTTP 401: it does not accept the token or key' });
 });

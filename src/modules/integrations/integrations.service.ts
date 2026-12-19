@@ -4,8 +4,9 @@ import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { audit, changes } from '../../lib/audit';
 import { encrypt } from '../../lib/secrets';
-import { ApiCallError, fetchRecords, fieldPaths, MAPPABLE, pathValue, type ApiConfigRow, type Credentials, type FieldMapping } from './client';
-import { CONFIG_COLUMNS } from './sync';
+import { ApiCallError, fetchRecords, type ApiConfigRow, type Credentials } from './client';
+import { fieldPaths, MAPPABLE, pathValue, type FieldMapping } from './fields';
+import { CONFIG_COLUMNS, keepRecognised } from './sync';
 
 /*
  * API configurations (PRD §4.1). Credentials are write-only: stored encrypted (AES-256-GCM), never returned, never written to
@@ -145,18 +146,26 @@ export const integrationsService = {
   },
 
   /*
-   * Calls the API once and reports what came back: how many records, the field paths of the first record (to set the
-   * mapping) and the first record as the mapping reads it. Nothing is saved except the configuration's last status.
+   * Calls the API once and reports what came back: how many records, the field paths of the fullest record and that record as the
+   * mapping reads it. Saved are only the configuration's last status and, while it has no batch id, the fields recognised.
    */
-  async test(id: string) {
-    const c = await one<ApiConfigRow>(`SELECT ${CONFIG_COLUMNS} FROM api_configurations WHERE id = $1 AND deleted_at IS NULL`, [id]);
+  async test(who: By, id: string) {
+    let c = await one<ApiConfigRow>(`SELECT ${CONFIG_COLUMNS} FROM api_configurations WHERE id = $1 AND deleted_at IS NULL`, [id]);
     if (!c) throw AppError.notFound('API configuration not found');
     try {
-      const { httpStatus, records } = await fetchRecords(c);
-      const first = records[0];
-      const preview = first === undefined ? null : Object.fromEntries(Object.entries(c.field_mapping).map(([k, p]) => [k, pathValue(first, p ?? '') ?? null]));
+      const { httpStatus, records, recognised } = await fetchRecords(c);
+      if (recognised) {
+        await keepRecognised(who, c, recognised);
+        c = { ...c, ...recognised };
+      }
+      const mapped = MAPPABLE.flatMap((k) => (c!.field_mapping[k] ? [[k, c!.field_mapping[k]!] as const] : []));
+      const read = (record: unknown) => mapped.map(([k, p]) => [k, pathValue(record, p) ?? null] as const);
+      /* The first record may be an incomplete one; the fullest shows most. */
+      const filled = (record: unknown) => read(record).filter(([, v]) => v !== null).length;
+      const first = records.slice(0, 500).reduce<unknown>((best, r) => (best === undefined || filled(r) > filled(best) ? r : best), undefined);
+      const preview = first === undefined ? null : Object.fromEntries(read(first));
       await one("UPDATE api_configurations SET last_status = 'OK', last_checked_at = now(), last_error = NULL WHERE id = $1 RETURNING id", [id]);
-      return { ok: true, http_status: httpStatus, records_found: records.length, field_paths: first === undefined ? [] : fieldPaths(first), mapped_preview: preview };
+      return { ok: true, http_status: httpStatus, records_found: records.length, field_paths: first === undefined ? [] : fieldPaths(first), mapped_preview: preview, recognised: !!recognised };
     } catch (err) {
       const message = err instanceof ApiCallError ? err.message : 'The API call failed';
       await one("UPDATE api_configurations SET last_status = 'FAILED', last_checked_at = now(), last_error = $2 WHERE id = $1 RETURNING id", [id, message]);

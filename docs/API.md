@@ -234,7 +234,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/api-configs` | `api_config.configure` | Creates an API configuration |
 | PUT | `/api-configs/:id` | `api_config.configure` | Replaces an API configuration (credentials left out are kept) |
 | DELETE | `/api-configs/:id` | `api_config.configure` | Removes an API configuration (its sync logs stay) |
-| POST | `/api-configs/:id/test` | `api_config.configure` | Calls the API once: number of records, the field paths of the first record and how the mapping reads it. Saves no batch |
+| POST | `/api-configs/:id/test` | `api_config.configure` | Calls the API once: number of records, the field paths of one record and how the mapping reads it. Recognises the fields while there is no batch id. Saves no batch |
 | POST | `/api-configs/:id/sync` | `api_config.sync` | Runs a synchronization now |
 | GET | `/api-configs/:id/sync-logs` | `api_config.view` | Synchronization history of a configuration, newest first |
 | GET | `/api-sync-logs/:id` | `api_config.view` | One synchronization: counts and the records skipped or with warnings |

@@ -1,9 +1,11 @@
 import { decrypt } from '../../lib/secrets';
+import { pathValue, type FieldMapping } from './fields';
+import { recognise, type Recognised } from './recognise';
 
 /*
  * The call to the third-party batch API (PRD §4.1, §4.3). Nothing about the API is assumed: the URL, method, authentication,
- * where the records are in the answer and which answer field feeds which SARTHI field all come from the API configuration,
- * set from the API's documentation (OPEN_QUESTIONS Q-9).
+ * where the records are in the answer and which answer field feeds which SARTHI field all come from the API configuration. The
+ * last two are read out of the first answer (recognise.ts) unless somebody entered them.
  */
 export interface ApiConfigRow {
   id: string;
@@ -22,32 +24,6 @@ export interface ApiConfigRow {
   /* Programs and courses that are new are added; a batch that has started there goes on here by itself (batches/start.ts). */
   auto_start: boolean;
 }
-
-/* The SARTHI fields a record can feed, each with the dot path of the answer field (set on the API Configuration screen). */
-export const MAPPABLE = [
-  'external_id',
-  'name',
-  'program_external_id',
-  'program_code',
-  'program_name',
-  'course_external_id',
-  'course_code',
-  'course_name',
-  'batch_quantity',
-  'approved_quantity',
-  'start_date',
-  'end_date',
-  'annexure_code',
-  'batch_code',
-  'centre_external_id',
-  'centre_code',
-  'centre_name',
-  'district_name',
-  'started_at',
-  'ended_at',
-] as const;
-export type Mappable = (typeof MAPPABLE)[number];
-export type FieldMapping = Partial<Record<Mappable, string>>;
 
 export type Credentials = { key: string } | { token: string } | { username: string; password: string };
 
@@ -81,11 +57,11 @@ function authHeaders(c: ApiConfigRow): Record<string, string> {
   return { Authorization: `Basic ${Buffer.from(`${cred.username ?? ''}:${cred.password ?? ''}`).toString('base64')}` };
 }
 
-export const pathValue = (obj: unknown, path: string): unknown =>
-  path === '' ? obj : path.split('.').reduce<unknown>((o, k) => (o !== null && typeof o === 'object' ? (o as Record<string, unknown>)[k] : undefined), obj);
-
-/* Calls the API and returns the list of records found at `records_path`. */
-export async function fetchRecords(c: ApiConfigRow): Promise<{ httpStatus: number; records: unknown[] }> {
+/*
+ * Calls the API and returns the list of records found at `records_path`. While the connection has no batch id, the list and its
+ * fields are recognised from the answer: `recognised` is what the caller then keeps on the connection.
+ */
+export async function fetchRecords(c: ApiConfigRow): Promise<{ httpStatus: number; records: unknown[]; recognised: Recognised | null }> {
   const url = callUrl(c);
   const headers: Record<string, string> = { Accept: 'application/json', ...authHeaders(c) };
   const init: RequestInit = { method: c.http_method, headers, signal: AbortSignal.timeout(c.timeout_ms), redirect: 'error' };
@@ -112,18 +88,18 @@ export async function fetchRecords(c: ApiConfigRow): Promise<{ httpStatus: numbe
   } catch {
     throw new ApiCallError('The API answer is not JSON', res.status);
   }
+  if (!c.field_mapping.external_id) {
+    const r = recognise(data, c);
+    if ('records' in r) return { httpStatus: res.status, ...r };
+    throw new ApiCallError(
+      r.fields.length
+        ? `No field of the answer was recognised as the id of a batch. Enter it on the connection under "More settings". The fields of the answer: ${r.fields.slice(0, 40).join(', ')}`
+        : 'There is no list of batches in the API answer',
+      res.status,
+    );
+  }
   const records = pathValue(data, c.records_path);
   if (!Array.isArray(records))
     throw new ApiCallError(c.records_path ? `No list of records at "${c.records_path}" in the API answer` : 'The API answer is not a list of records', res.status);
-  return { httpStatus: res.status, records };
-}
-
-/* The dot paths of a record's fields, to help set the mapping (values are not returned). */
-export function fieldPaths(record: unknown, prefix = '', out: string[] = []): string[] {
-  if (record === null || typeof record !== 'object' || Array.isArray(record)) {
-    if (prefix) out.push(prefix);
-    return out;
-  }
-  for (const [k, v] of Object.entries(record as Record<string, unknown>)) fieldPaths(v, prefix ? `${prefix}.${k}` : k, out);
-  return out.slice(0, 200);
+  return { httpStatus: res.status, records, recognised: null };
 }

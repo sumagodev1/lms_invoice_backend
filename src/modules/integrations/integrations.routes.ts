@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { Api, by } from '../../http/api';
 import { created, ok } from '../../http/respond';
 import { flag, idParams, text } from '../../http/schemas';
-import { MAPPABLE } from './client';
+import { MAPPABLE } from './fields';
 import { integrationsService } from './integrations.service';
 import { syncConfiguration } from './sync';
 
@@ -41,9 +41,8 @@ const body = z
   .superRefine((v, ctx) => {
     if (v.auth_type === 'API_KEY_HEADER' && !v.auth_header_name)
       ctx.addIssue({ code: 'custom', path: ['auth_header_name'], message: 'Enter the header that carries the API key' });
-    if (v.is_enabled && !v.field_mapping.external_id)
-      ctx.addIssue({ code: 'custom', path: ['field_mapping', 'external_id'], message: 'Enter the name of the field that identifies a batch in the answer, for IPP: id' });
-    if (v.auto_start && !v.field_mapping.started_at)
+    /* Without a batch id the fields are recognised from the first answer (recognise.ts). */
+    if (v.auto_start && v.field_mapping.external_id && !v.field_mapping.started_at)
       ctx.addIssue({ code: 'custom', path: ['field_mapping', 'started_at'], message: 'Map the moment a batch started: only started batches go on by themselves' });
   });
 
@@ -91,12 +90,12 @@ integrationsApi.post(
   {
     auth: 'user',
     can: 'api_config.configure',
-    summary: 'Calls the API once: number of records, the field paths of the first record and how the mapping reads it. Saves no batch',
+    summary: 'Calls the API once: number of records, the field paths of one record and how the mapping reads it. Recognises the fields while there is no batch id. Saves no batch',
     params: idParams,
     notFound: 'API configuration not found',
   },
   async (c) => {
-    const r = await integrationsService.test(c.params.id);
+    const r = await integrationsService.test(by(c), c.params.id);
     ok(c.res, r, r.ok ? 'The API answered' : 'The API call failed');
   },
 );

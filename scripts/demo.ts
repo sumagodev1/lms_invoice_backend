@@ -269,12 +269,9 @@ async function main() {
   });
   await new Promise<void>((resolve) => ippApi.listen(0, '127.0.0.1', resolve));
   const ippConfig = await call('super', 'POST', '/api-configs', {
-    name: 'IPP', base_url: `http://127.0.0.1:${(ippApi.address() as AddressInfo).port}`, endpoint: '/api/v1/ipp/integrations/invoicing/batches', records_path: 'data', auth_type: 'BEARER',
+    name: 'IPP', base_url: `http://127.0.0.1:${(ippApi.address() as AddressInfo).port}`, endpoint: '/api/v1/ipp/integrations/invoicing/batches', auth_type: 'BEARER',
     credentials: { token: 'demo-only-key-0123456789-0123456789' }, request_params: { started_from: day(-60) },
-    field_mapping: {
-      external_id: 'id', batch_code: 'code', name: 'name', program_code: 'program.code', program_name: 'program.name', course_external_id: 'course.id', course_code: 'course.code', course_name: 'course.name',
-      centre_external_id: 'centre.id', centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name', batch_quantity: 'size', approved_quantity: 'students', start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
-    },
+    /* Its fields are recognised from the answer. */
     sync_frequency_minutes: 1, auto_start: true, is_enabled: true,
   });
   await call('super', 'POST', `/api-configs/${ippConfig.id}/sync`);
