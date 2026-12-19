@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import type request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
-import { annexureId, createTestContext, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, type TestContext } from './helpers/app';
+import { annexureId, createTestContext, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, needVerifications, type TestContext } from './helpers/app';
 
 /*
  * One batch through the whole workflow of PRD §21, each step by the role that does it: API → approval → PO → verification →
@@ -45,6 +45,7 @@ const keep = async (what: string, url: string) => issued.push({ what, url, bytes
 
 beforeAll(async () => {
   t = await createTestContext();
+  await needVerifications(t);
   const record = {
     batchId: 'EXT-WF-1', batchName: 'Workflow Batch', course: { code: 'WF1' }, qty: 30, dates: { start: '01/01/2027', end: '31/03/2027' }, annexure: 'annexure_1',
   };

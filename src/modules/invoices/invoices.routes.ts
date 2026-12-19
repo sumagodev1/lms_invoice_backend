@@ -171,6 +171,17 @@ invoicesApi.get(
   },
 );
 
+invoicesApi.get(
+  '/invoices/:id/logo',
+  { auth: 'user', can: 'invoices.view', summary: 'The logo printed on an invoice, as it was when it was issued', params: idParams, notFound: 'The invoice has no logo', file: 'The image' },
+  async (c) => {
+    const l = await invoicesService.logo(c.params.id);
+    c.res.setHeader('Content-Type', l.mime_type);
+    c.res.setHeader('X-Content-Type-Options', 'nosniff');
+    c.res.end(l.bytes);
+  },
+);
+
 invoicesApi.post(
   '/invoices/:id/cancel',
   {

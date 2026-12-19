@@ -10,11 +10,12 @@ import type { MilestoneTerms } from '../src/domain/milestones/types';
 import { renderNumber } from '../src/domain/numbering';
 import { setToday } from '../src/lib/dates';
 import { dec } from '../src/lib/money';
-import { approvedBatch, createTestContext, milestonesOf, type TestContext } from './helpers/app';
+import { approvedBatch, createTestContext, milestonesOf, needVerifications, type TestContext } from './helpers/app';
 
 let t: TestContext;
 beforeAll(async () => {
   t = await createTestContext();
+  await needVerifications(t);
 });
 afterAll(() => setToday('2026-12-18'));
 

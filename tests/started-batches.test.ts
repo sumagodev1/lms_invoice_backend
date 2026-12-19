@@ -207,9 +207,8 @@ describe('a batch that has started in IPP', () => {
       expect(now).toMatchObject({ status: 'APPROVED', end_date: '2027-04-08', external_ended_at: '2027-04-08T11:00:00.000Z', conflicts: [] });
       const after = await milestonesOf(t, b.id);
       expect(after.map((m) => m.expected_date)).toEqual(['2027-01-01', '2027-04-08', '2027-07-07']);
-      /* What Annexure 1 asks for besides the end is still needed. */
-      expect(after[1]!.blockers).toHaveLength(2);
-      for (const x of after[1]!.blockers) expect(x).toMatch(/verification has not been submitted/);
+      /* The end was all that the completion waited for. */
+      expect(after[1]).toMatchObject({ status: 'DUE', can_generate: true, blockers: [] });
       const note = (await told(b.id)).filter((n) => n.kind === 'BATCH_ENDED');
       expect(note).toHaveLength(1);
       expect(note[0]!.title).toBe('IPP batch 1 ended on 08/04/2027');

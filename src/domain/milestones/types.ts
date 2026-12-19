@@ -65,6 +65,8 @@ export interface VerificationState {
 
 export interface EligibilityContext {
   today: string;
+  /* Whether invoices wait for their verifications (the setting invoice_needs_verification, OPEN_QUESTIONS Q-63). */
+  verify: boolean;
   batch: { status: string; start_date: string | null; end_date: string | null };
   verifications: Map<VerificationKind, VerificationState>;
 }

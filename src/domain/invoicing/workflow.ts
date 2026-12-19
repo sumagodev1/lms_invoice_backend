@@ -58,13 +58,19 @@ export interface InvoiceLine {
   gross: Dec;
 }
 
-/* The verifications a milestone needs: those its type always needs, plus those its configuration adds. */
-export function neededKinds(rules: AnnexureRules, m: Pick<MilestoneTerms, 'eligibility_type' | 'required_verifications'>): VerificationKind[] {
-  return [...new Set([...(rules.milestone_types[m.eligibility_type] ?? []), ...m.required_verifications])];
+/*
+ * The verifications a milestone needs: those its type always needs, plus those its configuration adds. Where invoices do not wait
+ * for verifications (`verify` false) only the placement remains: it is the condition itself, as it says how many were placed.
+ */
+export function neededKinds(rules: AnnexureRules, m: Pick<MilestoneTerms, 'eligibility_type' | 'required_verifications'>, verify: boolean): VerificationKind[] {
+  const all = [...new Set([...(rules.milestone_types[m.eligibility_type] ?? []), ...m.required_verifications])];
+  return verify ? all : all.filter((k) => k === 'PLACEMENT');
 }
 
 /* Shared: each needed verification approved (or only submitted, when the milestone needs no approval), with its documents. */
 export function verificationBlockers(kinds: VerificationKind[], m: MilestoneTerms, ctx: EligibilityContext): string[] {
+  /* Documents belong to a verification: without one there is nowhere to put them. */
+  if (!ctx.verify && !kinds.length) return [];
   const out: string[] = [];
   for (const kind of kinds) {
     const v = ctx.verifications.get(kind);
@@ -94,7 +100,7 @@ export function typeBlockers(rules: AnnexureRules, m: MilestoneTerms, ctx: Eligi
   const out: string[] = [];
   if (m.eligibility_type === 'MID_COURSE' && (!ctx.batch.start_date || !ctx.batch.end_date))
     out.push('The course duration is not available (start and end dates are needed)');
-  out.push(...verificationBlockers(neededKinds(rules, m), m, ctx));
+  out.push(...verificationBlockers(neededKinds(rules, m, ctx.verify), m, ctx));
   if (m.eligibility_type === 'COMMENCEMENT') {
     const v = ctx.verifications.get('COMMENCEMENT');
     if (v && v.event_date > ctx.today) out.push(`Training commences on ${displayDate(v.event_date)}`);

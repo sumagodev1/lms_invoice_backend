@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
 import { replaceMailer, type Mail } from '../src/lib/mailer';
-import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, type TestContext } from './helpers/app';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, needVerifications, type TestContext } from './helpers/app';
 
 /*
  * What runs by itself from the moment a course has its Annexure: the batches start, the schedule counts from invoice to
@@ -16,6 +16,7 @@ let refuse: string | null = null;
 
 beforeAll(async () => {
   t = await createTestContext();
+  await needVerifications(t);
   a1 = await annexureId(t.db, 'ANNEXURE_1');
   a2 = await annexureId(t.db, 'ANNEXURE_2');
   const company = await t.as('super').post('/company-profiles', {

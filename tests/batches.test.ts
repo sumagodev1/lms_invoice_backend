@@ -1,10 +1,11 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
-import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, needVerifications, type TestContext } from './helpers/app';
 
 let t: TestContext;
 beforeAll(async () => {
   t = await createTestContext();
+  await needVerifications(t);
 });
 
 describe('manual batch entry', () => {

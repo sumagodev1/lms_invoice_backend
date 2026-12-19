@@ -70,7 +70,7 @@ async function invoicesRelyingOn(db: Db, batchId: string, kind: VerificationKind
     [batchId],
     db,
   );
-  return list.filter((x) => neededKinds(workflowOf(x.annexure).rules, x).includes(kind)).map((x) => x.invoice_number);
+  return list.filter((x) => neededKinds(workflowOf(x.annexure).rules, x, true).includes(kind)).map((x) => x.invoice_number);
 }
 
 const lockVerification = async (db: Db, id: string) => {

@@ -17,6 +17,8 @@ export const SETTINGS = {
   payment_terms_days: z.number().int().min(0).max(365),
   /* Q-1: the first invoice quantity of a milestone. */
   invoice_quantity_default: z.enum(['APPROVED_ELSE_ORIGINAL', 'ORIGINAL']),
+  /* Q-63: an invoice waits until the verifications of its milestone are approved (false = its day in the Annexure is enough). */
+  invoice_needs_verification: z.boolean(),
   /* Q-25: the user who submitted a verification may also approve it (false = another user must approve). */
   verification_self_approval: z.boolean(),
   /* Q-29: the quantity a PO is valued on: the original batch quantity, or the approved candidates when recorded. */
@@ -43,6 +45,7 @@ export const SETTINGS = {
 export type Settings = { [K in keyof typeof SETTINGS]: z.infer<(typeof SETTINGS)[K]> };
 
 const DEFAULTS: Settings = { upcoming_window_days: 30, payment_terms_days: 30, invoice_quantity_default: 'APPROVED_ELSE_ORIGINAL',
+  invoice_needs_verification: false,
   verification_self_approval: true,
   po_quantity_basis: 'ORIGINAL',
   invoice_number_format: 'INV/{FY}/{SEQ:4}',
@@ -91,8 +94,13 @@ settingsApi.patch(
       }
       const after = await getSettings(tx);
       await audit(tx, by(c), { action: 'settings.update', entity: 'settings', before, after });
-      return after;
+      return { before, after };
     });
-    ok(c.res, result, 'Settings saved');
+    /* What may be invoiced changes with it: at once, not at the next hourly run (which tries again if this fails). */
+    if (result.before.invoice_needs_verification !== result.after.invoice_needs_verification) {
+      const { jobOf, runJob } = await import('../../jobs/jobs');
+      await runJob(jobOf('milestone-refresh')!);
+    }
+    ok(c.res, result.after, 'Settings saved');
   },
 );

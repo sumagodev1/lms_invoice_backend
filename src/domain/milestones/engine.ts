@@ -340,7 +340,7 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
     [batchId],
     db,
   );
-  const ctx = { today: when, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, verifications };
+  const ctx = { today: when, verify: settings.invoice_needs_verification, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, verifications };
   /* The system that has not said yet that the batch has ended (OPEN_QUESTIONS Q-54). */
   const runsIn = b.external_ended_at ? null : b.end_from;
   let changed = 0;

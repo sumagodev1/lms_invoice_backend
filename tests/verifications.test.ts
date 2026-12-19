@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
-import { approvedBatch, createTestContext, milestonesOf, type TestContext } from './helpers/app';
+import { approvedBatch, createTestContext, milestonesOf, needVerifications, type TestContext } from './helpers/app';
 
 let t: TestContext;
 beforeAll(async () => {
   t = await createTestContext();
+  await needVerifications(t);
 });
 afterAll(() => setToday('2026-12-18'));
 

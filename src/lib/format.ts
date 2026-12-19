@@ -60,3 +60,23 @@ export function invoiceAmountInWords(amount: string): string {
   const w = inWords(amount);
   return `${w.rupees} Rupees${w.paise} Only`;
 }
+
+/*
+ * An address as it is printed: the line breaks that were entered stay, without stray spaces; a longer line is broken after its
+ * commas. The panel does the same (invoice_front, src/format.ts).
+ */
+export const addressLines = (address: string, most = 40): string[] =>
+  address
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .flatMap((l) => {
+      if (l.length <= most) return [l];
+      const out: string[] = [];
+      for (const part of l.replace(/,\s+|,(?=\D)/g, ',\n').split('\n')) {
+        const last = out[out.length - 1];
+        if (last !== undefined && last.length + 1 + part.length <= most) out[out.length - 1] = `${last} ${part}`;
+        else out.push(part);
+      }
+      return out;
+    });

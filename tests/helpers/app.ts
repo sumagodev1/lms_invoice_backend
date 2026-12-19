@@ -161,3 +161,9 @@ export const milestonesOf = async (t: TestContext, batchId: string) =>
     invoice_quantity: number;
     percentage: string;
   }[];
+
+/* Switches on that invoices wait for approved verifications (off by default, OPEN_QUESTIONS Q-63), for the tests of that. */
+export async function needVerifications(t: TestContext, on = true) {
+  const r = await t.as('super').patch('/settings', { invoice_needs_verification: on });
+  if (r.status !== 200) throw new Error(JSON.stringify(r.body));
+}

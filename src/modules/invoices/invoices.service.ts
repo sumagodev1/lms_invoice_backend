@@ -17,7 +17,7 @@ import { addDays, today } from '../../lib/dates';
 import { inr } from '../../lib/format';
 import { mailConfigured } from '../../lib/mailer';
 import { dec } from '../../lib/money';
-import { readFile, removeFile, saveFile } from '../../lib/storage';
+import { readBytes, readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderTaxInvoice } from '../../pdf/tax-invoice';
 import { notify } from '../automation/notifications.service';
@@ -324,7 +324,7 @@ export const invoicesService = {
       dbx,
     );
     const active = invoices.find((i) => i.status === 'ISSUED') ?? null;
-    const kinds = neededKinds(workflowOf(t.annexure).rules, m);
+    const kinds = neededKinds(workflowOf(t.annexure).rules, m, (await getSettings(dbx)).invoice_needs_verification);
     const approvals = await rows(
       `SELECT v.id, v.kind, v.status, v.event_date, v.submitted_at, us.name AS submitted_by_name, v.decided_at, ud.name AS decided_by_name,
               v.decision_reason, p.placement_percentage::text
@@ -615,6 +615,16 @@ export const invoicesService = {
       await audit(tx, who, { action: 'invoice.mail', entity: 'invoice', recordId: id, after: { to: inv.invoice_mail_to } });
       return { to: inv.invoice_mail_to };
     });
+  },
+
+  /* The logo its PDF was printed with; a new one of the company does not change an issued invoice. */
+  async logo(id: string) {
+    const d = await one<{ storage_key: string; mime_type: string }>(
+      "SELECT d.storage_key, d.mime_type FROM invoices i JOIN documents d ON d.id = (i.content->'seller'->>'logo_document_id')::uuid WHERE i.id = $1",
+      [id],
+    );
+    if (!d) throw AppError.notFound('The invoice has no logo');
+    return { bytes: await readBytes(d.storage_key), mime_type: d.mime_type };
   },
 
   async download(id: string) {

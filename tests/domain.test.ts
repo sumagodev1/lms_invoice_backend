@@ -80,7 +80,8 @@ const item = (over: Partial<MilestoneTerms>): MilestoneTerms => ({
   ...over,
 });
 
-const ctx = (list: Partial<VerificationState>[], today = '2027-07-01'): EligibilityContext => ({
+const ctx = (list: Partial<VerificationState>[], today = '2027-07-01', verify = true): EligibilityContext => ({
+  verify,
   today,
   batch: { status: 'APPROVED', ...batch },
   verifications: new Map(

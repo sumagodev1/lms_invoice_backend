@@ -164,6 +164,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/invoices/:id` | `invoices.view` | One invoice with everything it prints |
 | POST | `/invoices/:id/mail` | `invoices.generate` | Mails an issued invoice with its PDF to the addresses configured for its Annexure (within a minute) |
 | GET | `/invoices/:id/download` | `invoices.download` | The Tax Invoice PDF exactly as it was issued |
+| GET | `/invoices/:id/logo` | `invoices.view` | The logo printed on an invoice, as it was when it was issued |
 | POST | `/invoices/:id/cancel` | `invoices.cancel` | Cancels an invoice with a reason (kept with its number and PDF); the milestone can then be invoiced again (a replacement) |
 | GET | `/invoices/:id/history` | `invoices.view_history` | What happened to an invoice: issue, cancellation, payments, quantity changes |
 

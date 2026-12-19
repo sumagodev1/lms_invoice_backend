@@ -13,6 +13,7 @@ import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
 import { audit, changes } from '../../lib/audit';
+import { getSettings } from '../settings/settings';
 
 /*
  * Batches (PRD §4). A batch comes from the third-party API or is entered by hand; either way it exists once (unique per course
@@ -145,7 +146,8 @@ export async function getBatch(id: string, db?: Db) {
     db,
   );
   /* needed_verifications: those its Annexure's rules (of the batch's own terms) ask for the type, plus those its configuration adds. */
-  const milestones = own.map(({ annexure, ...m }) => ({ ...m, needed_verifications: neededKinds(workflowOf(annexure).rules, m) }));
+  const { invoice_needs_verification } = await getSettings(db);
+  const milestones = own.map(({ annexure, ...m }) => ({ ...m, needed_verifications: neededKinds(workflowOf(annexure).rules, m, invoice_needs_verification) }));
   const conflicts = await rows(
     `SELECT id, field, local_value, api_value, detected_at FROM batch_sync_conflicts WHERE batch_id = $1 AND status = 'OPEN' ORDER BY detected_at`,
     [id],

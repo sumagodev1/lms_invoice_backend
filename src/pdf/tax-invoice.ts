@@ -1,9 +1,9 @@
 import type { InvoiceContent } from '../domain/invoice';
-import { inr } from '../lib/format';
+import { addressLines, inr } from '../lib/format';
 import { bottom, fitSize, footers, INK, openDoc, paragraph, type Doc } from './kit';
 
 /*
- * The Tax Invoice PDF (PRD §10), laid out as the sample tax invoice the client gave: the heading; the seller on the left, with
+ * The Tax Invoice PDF (PRD §10), laid out as the sample tax invoice the client gave: the logo and the heading; the seller on the left, with
  * date, invoice number, PO number and vendor code on the right; BILL TO; one table with black rules, where CGST and SGST share a
  * column; its TOTAL row; the amount in words; the bank details; the seller's name under the space for the signature.
  *
@@ -13,10 +13,14 @@ import { bottom, fitSize, footers, INK, openDoc, paragraph, type Doc } from './k
  */
 const X = 26;
 const SIZE = 9;
+/* The header: where it starts, the edge of the seller's lines, and the size of its text. */
+const TOP = 20;
+const LEFT = X + 16;
+const HEAD = 9.5;
 const THIN = 0.7;
 const THICK = 1.5;
 const PAD = 4;
-type Line = { text: string; bold?: boolean } | null | false | undefined;
+type Line = { text: string; bold?: boolean; value?: string } | null | false | undefined;
 
 const UNIT: Record<string, string> = { PER_CANDIDATE: 'Candidate', PER_MONTH: 'Month', PER_DAY: 'Day' };
 const plain = (n: string | null | undefined) => String(Number(n ?? 0));
@@ -25,58 +29,72 @@ const shortDate = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso
 /* A state or country the address already names is not repeated. */
 const unlessIn = (address: string, name: string) => !address.toLowerCase().includes(name.toLowerCase()) && name;
 
-/* Lines of text from (x, y) down; returns where they end. */
-function lines(doc: Doc, x: number, y: number, w: number, all: Line[]): number {
+/* Lines of text from (x, y) down; returns where they end. `value`: after a bold label, in the plain weight. */
+function lines(doc: Doc, x: number, y: number, w: number, all: Line[], size = SIZE, lineGap = -1): number {
   let at = y;
   for (const l of all) {
     if (!l) continue;
-    doc.font(l.bold ? 'B' : 'R').fontSize(SIZE).fillColor(INK).text(l.text, x, at, { width: w, lineGap: -1 });
+    doc.font(l.bold ? 'B' : 'R').fontSize(size).fillColor(INK).text(l.text, x, at, { width: w, lineGap, continued: !!l.value });
+    if (l.value) doc.font('R').text(l.value, { width: w, lineGap });
     at = doc.y;
   }
   return at;
 }
 
+/* The logo at the top left, in a box of 150 × 50 points, never larger than it was made. Returns its height. */
+function drawLogo(doc: Doc, logo: Buffer): number {
+  try {
+    const { width, height } = (doc as unknown as { openImage(b: Buffer): { width: number; height: number } }).openImage(logo);
+    const scale = Math.min(150 / width, 50 / height, 1);
+    doc.image(logo, LEFT, TOP, { width: width * scale, height: height * scale });
+    return height * scale;
+  } catch {
+    /* An unreadable image is left out. */
+    return 0;
+  }
+}
+
+/*
+ * The logo with the heading; the seller, every line from the same edge, with the references in a column of their own on the right;
+ * under them BILL TO, set in a little, all its lines from one edge too.
+ */
 function header(doc: Doc, c: InvoiceContent, logo: Buffer | null): number {
   const w = doc.page.width;
-  let top = 24;
-  if (logo) {
-    try {
-      doc.image(logo, X + 16, 20, { fit: [110, 42] });
-      top = 30;
-    } catch {
-      /* An unreadable image is left out. */
-    }
-  }
-  doc.font('B').fontSize(14.5).fillColor(INK).text(c.title, 0, top, { width: w, align: 'center' });
-  const y = Math.max(doc.y + 14, logo ? 70 : 0);
+  const high = logo ? drawLogo(doc, logo) : 0;
+  doc.font('B').fontSize(14.5).fillColor(INK).text(c.title, 0, Math.max(TOP + 4, TOP + high / 2 - 10), { width: w, align: 'center' });
+  const y = Math.max(doc.y + 14, high ? TOP + high + 10 : 0);
   const s = c.seller;
-  const sellerEnd = lines(doc, X + 16, y, 340, [
-    { text: s.name, bold: true },
-    { text: s.address },
-    !!unlessIn(s.address, s.state) && { text: s.state },
-    !!s.gstin && { text: `GSTIN No. : ${s.gstin}`, bold: true },
-    !!s.pan && { text: `Pan No.- ${s.pan}`, bold: true },
-  ]);
-  const refs = lines(doc, w - X - 152, y + 20, 152, [
+  const b = c.buyer;
+  const refs: Line[] = [
     { text: `DATE: ${shortDate(c.invoice_date)}`, bold: true },
     { text: `INVOICE No. – ${c.invoice_number}`, bold: true },
     { text: `P.O. No.- ${c.po?.number ?? ''}`, bold: true },
-    { text: `Vendor Code:- ${c.buyer.vendor_code ?? ''}`, bold: true },
+    { text: 'Vendor Code:- ', bold: true, value: b.vendor_code ?? '' },
     !!c.replaces && { text: `Replaces invoice ${c.replaces.invoice_number}` },
-  ]);
-  const b = c.buyer;
+  ];
+  /* The column begins where the sample has it, or further left when a number needs the room. */
+  const widest = Math.max(...refs.map((l) => (l ? doc.font('B').fontSize(HEAD).widthOfString(l.text + (l.value ?? '')) : 0))) + 2;
+  const x = Math.max(w / 2 + 10, Math.min(w * 0.7, w - X - widest));
+  const sellerEnd = lines(doc, LEFT, y, x - LEFT - 14, [
+    { text: s.name, bold: true },
+    ...addressLines(s.address).map((text) => ({ text })),
+    !!unlessIn(s.address, s.state) && { text: s.state },
+    !!s.gstin && { text: `GSTIN No. : ${s.gstin}`, bold: true },
+    !!s.pan && { text: `Pan No.- ${s.pan}`, bold: true },
+  ], HEAD, 0);
+  const refsEnd = lines(doc, x, y + 20, w - X - x, refs, HEAD, 0);
   /* The sample leaves room under the seller, for a letterhead's window; a long address takes from it. */
-  const billTo = Math.max(Math.max(sellerEnd, refs) + 24, 196);
-  return lines(doc, X + 31, billTo, 400, [
+  const billTo = Math.max(Math.max(sellerEnd, refsEnd) + 24, 196);
+  return lines(doc, LEFT + 15, billTo, 400, [
     { text: 'BILL TO:', bold: true },
     { text: b.name, bold: true },
-    { text: b.billing_address },
+    ...addressLines(b.billing_address).map((text) => ({ text })),
     !!unlessIn(b.billing_address, b.state) && { text: b.state },
     !!unlessIn(b.billing_address, b.country) && { text: b.country },
     !!b.gstin && { text: `Gst No.- ${b.gstin}`, bold: true },
     !!b.buyer_name && { text: `Buyer Name :- ${b.buyer_name}`, bold: true },
     c.tax.supply_type === 'INTER_STATE' && { text: `Place of supply: ${b.state} (${b.state_code})` },
-  ]);
+  ], HEAD, 0);
 }
 
 /* The GST column: its heading, what stands in the line (CGST over SGST), and the sum in the TOTAL row. */
@@ -174,7 +192,7 @@ export async function renderTaxInvoice(c: InvoiceContent, opts: { logo: Buffer |
   const { doc, done } = openDoc({ title: `Tax Invoice ${c.invoice_number}`, subject: c.line.description });
   doc.page.margins.left = X;
   doc.page.margins.right = X;
-  closing(doc, c, items(doc, c, header(doc, c, opts.logo) + 3));
+  closing(doc, c, items(doc, c, header(doc, c, opts.logo) + 6));
   if (c.terms_and_conditions) {
     doc.font('B').fontSize(SIZE).fillColor(INK).text('Terms and Conditions:', doc.page.margins.left, doc.y);
     paragraph(doc, c.terms_and_conditions, 8);

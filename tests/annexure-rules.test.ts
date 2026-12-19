@@ -3,7 +3,7 @@ import { workflowOf } from '../src/domain/invoicing';
 import { ANNEXURE_2_RULES } from '../src/domain/invoicing/annexure2';
 import { descriptionProblem, renderDescription, type AnnexureRules } from '../src/domain/invoicing/rules';
 import { setToday } from '../src/lib/dates';
-import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, needVerifications, type TestContext } from './helpers/app';
 
 /*
  * What a user configures of an Annexure besides its milestones: the milestone types with their verifications, the order rules
@@ -14,6 +14,7 @@ let a1: string;
 let a2: string;
 beforeAll(async () => {
   t = await createTestContext();
+  await needVerifications(t);
   a1 = await annexureId(t.db, 'ANNEXURE_1');
   a2 = await annexureId(t.db, 'ANNEXURE_2');
 });
