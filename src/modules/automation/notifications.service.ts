@@ -12,6 +12,7 @@ import { receivedSql } from '../invoices/received';
 export type NotificationKind =
   | 'BATCH_WAITING'
   | 'BATCH_STARTED'
+  | 'BATCH_ENDED'
   | 'BATCH_CHANGED'
   | 'STUDENTS_CHANGED'
   | 'INVOICE_ISSUED'
@@ -24,6 +25,7 @@ export type NotificationKind =
 const AUDIENCE: Record<NotificationKind, Permission> = {
   BATCH_WAITING: 'batches.edit',
   BATCH_STARTED: 'batches.view',
+  BATCH_ENDED: 'invoices.view',
   BATCH_CHANGED: 'batches.edit',
   STUDENTS_CHANGED: 'invoices.view',
   INVOICE_ISSUED: 'invoices.view',

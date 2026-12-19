@@ -23,12 +23,13 @@ export interface AnnexureSource {
 
 /*
  * The description of service on the invoice (PRD §10.5): text with the placeholders below. A part between two dashes whose
- * placeholder has no value (a course without a duration) is left out.
+ * placeholder has no value (a course without a duration, a batch without a centre) is left out.
  */
 export const DESCRIPTION_FIELDS = {
   PROGRAM: 'Program',
   COURSE: 'Course',
   BATCH: 'Batch',
+  CENTRE: 'Centre',
   ANNEXURE: 'Annexure',
   MILESTONE_NO: 'Number of the milestone',
   MILESTONE_CODE: 'Code of the milestone',
@@ -40,6 +41,8 @@ export const DESCRIPTION_FIELDS = {
 export type DescriptionField = keyof typeof DESCRIPTION_FIELDS;
 
 const TOKEN = /\{([A-Z_]+)\}/g;
+/* Those that may have no value. */
+const MAY_BE_EMPTY = ['CENTRE', 'MILESTONE_DESCRIPTION', 'DURATION'];
 
 export function descriptionProblem(format: string): string | null {
   const names = [...format.matchAll(TOKEN)].map((m) => m[1]!);
@@ -47,6 +50,7 @@ export function descriptionProblem(format: string): string | null {
   if (unknown) return `{${unknown}} is not known. Use ${Object.keys(DESCRIPTION_FIELDS).map((k) => `{${k}}`).join(' ')}`;
   if (/[{}]/.test(format.replace(TOKEN, ''))) return 'Write each placeholder in capital letters between { and }, such as {BATCH}';
   if (!names.length) return 'Use at least one placeholder, such as {BATCH}; otherwise every invoice says the same';
+  if (names.every((n) => MAY_BE_EMPTY.includes(n))) return 'Use at least one placeholder that always has a value, such as {BATCH}';
   return null;
 }
 

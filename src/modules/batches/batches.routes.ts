@@ -18,6 +18,7 @@ const approvedQuantity = z
 const fields = {
   program_id: uuid,
   course_id: uuid,
+  centre_id: uuid.nullable().optional(),
   name: text('Batch name', 1, 200),
   batch_quantity: positiveInt('Batch quantity'),
   approved_quantity: approvedQuantity.optional(),
@@ -42,6 +43,7 @@ batchesApi.get(
         search: z.string().trim().max(100).optional(),
         program_id: uuid.optional(),
         course_id: uuid.optional(),
+        centre_id: uuid.optional(),
         annexure_type_id: uuid.optional(),
         status: z.enum(['DRAFT', 'APPROVED', 'CANCELLED']).optional(),
         source: z.enum(['API', 'MANUAL']).optional(),
@@ -80,13 +82,14 @@ batchesApi.patch(
     auth: 'user',
     can: 'batches.edit',
     summary:
-      'Changes a batch. After approval only the name, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason',
+      'Changes a batch. After approval only the name, centre, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason',
     params: idParams,
     notFound: 'Batch not found',
     body: z
       .object({
         program_id: uuid.optional(),
         course_id: uuid.optional(),
+        centre_id: fields.centre_id,
         name: fields.name.optional(),
         batch_quantity: fields.batch_quantity.optional(),
         approved_quantity: approvedQuantity.optional(),

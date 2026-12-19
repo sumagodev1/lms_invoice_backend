@@ -22,6 +22,7 @@ export interface ReportFilter {
   to?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   batch_id?: string;
   annexure_type_id?: string;
   milestone_code?: string;
@@ -43,6 +44,8 @@ export interface ReportDefinition {
   date: string;
   /* Whether the report can be narrowed to one milestone. */
   milestone: boolean;
+  /* Its rows are the centres, so that column always stays. */
+  byCentre?: boolean;
   /* The values of the status filter; empty when it takes none. */
   statuses: readonly string[];
   columns: ReportColumn[];

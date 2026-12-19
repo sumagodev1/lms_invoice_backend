@@ -3,11 +3,12 @@ import type { By } from '../../http/api';
 import { audit } from '../../lib/audit';
 import { addDays, today } from '../../lib/dates';
 import { displayDate } from '../../lib/format';
+import { endFromSql } from '../../modules/batches/source-system';
 import { receivedSql } from '../../modules/invoices/received';
 import { getSettings, type Settings } from '../../modules/settings/settings';
 import { workflowOf } from '../invoicing';
 import type { AnnexureRules } from '../invoicing/rules';
-import { expectedDate } from './dates';
+import { expectedDate, onBatchEnd } from './dates';
 import { commonBlockers, deriveStatus, type InvoiceSummary } from './status';
 import type { MilestoneTerms, VerificationKind, VerificationState } from './types';
 
@@ -255,6 +256,7 @@ interface Before {
   code: string;
   date: string | null;
   waiting: boolean;
+  onEnd: boolean;
 }
 
 /* The live verifications of a batch, with the kinds of their documents and the placement %. */
@@ -277,8 +279,9 @@ export async function verificationStates(db: Db, batchId: string): Promise<Map<V
  * (domain/locks.ts), so it never writes a status worked out from values that another request is changing.
  */
 export async function refreshBatch(db: Db, batchId: string, when: string = today()): Promise<number> {
-  const b = await one<BatchRow>(
-    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id
+  const b = await one<BatchRow & { external_ended_at: Date | null; end_from: string | null }>(
+    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
+            external_ended_at, ${endFromSql('batches')} AS end_from
      FROM batches WHERE id = $1 FOR UPDATE`,
     [batchId],
     db,
@@ -298,6 +301,8 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
     db,
   );
   const ctx = { today: when, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, verifications };
+  /* The system that has not said yet that the batch has ended (OPEN_QUESTIONS Q-54). */
+  const runsIn = b.external_ended_at ? null : b.end_from;
   let changed = 0;
   /* The milestone before, for a schedule that counts from invoice to invoice. */
   let previous = null as Before | null;
@@ -308,16 +313,20 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
     const quantity = !invoice && m.invoice_quantity_source === 'DEFAULT' ? defaultQuantity(b, settings) || m.invoice_quantity : m.invoice_quantity;
     /* Its days count from that invoice, so it cannot come first. A milestone that is not payable holds nothing up. */
     const waitsFor = m.date_method === 'DAYS_AFTER_PREVIOUS' && before?.waiting ? before.code : null;
+    /* A milestone the Annexure puts on the end of the batch is not invoiced on a planned end date. */
+    const onEnd = onBatchEnd(m, before?.onEnd);
+    const waitsForEnd = !invoice && onEnd ? runsIn : null;
     const blockers = [
+      ...(waitsForEnd ? [`The batch has not ended in ${waitsForEnd} yet`] : []),
       ...(waitsFor ? [`Waits for the invoice of ${waitsFor}`] : []),
       ...commonBlockers({ batchStatus: b.status, expectedDate: expected, today: when, invoiceQuantity: quantity }),
       ...workflows.get(m.snapshot_id)!.conditionBlockers(m, ctx),
     ];
     let notEligible = m.not_eligible;
     /* The stipulated period of the placement condition has passed (OPEN_QUESTIONS Q-21): not payable, never a receivable. It has
-       not begun while the milestone still waits for our own invoice before it. */
+       not begun while the milestone still waits for our own invoice before it, or for the end of the batch. */
     if (
-      !invoice && !notEligible && !waitsFor && m.eligibility_type === 'PLACEMENT' && m.not_payable_after_days && expected &&
+      !invoice && !notEligible && !waitsFor && !waitsForEnd && m.eligibility_type === 'PLACEMENT' && m.not_payable_after_days && expected &&
       when > addDays(expected, m.not_payable_after_days) && blockers.length > 0
     ) {
       notEligible = true;
@@ -328,7 +337,7 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
       );
       await audit(db, null, { action: 'milestone.not_eligible', entity: 'batch_milestone', recordId: m.id, reason: reasonText });
     }
-    previous = { code: m.code, date: invoice ? invoice.invoice_date : expected, waiting: !invoice && !notEligible };
+    previous = { code: m.code, date: invoice ? invoice.invoice_date : expected, waiting: !invoice && !notEligible, onEnd: onEnd && !invoice };
     const s = deriveStatus({
       today: when,
       upcomingWindowDays: settings.upcoming_window_days,

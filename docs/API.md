@@ -32,7 +32,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | DELETE | `/users/:id` | `users_roles.delete` | Deletes a user (kept in history) |
 | GET | `/audit-logs` | `audit.view` | The audit log, newest first, with filters |
 
-## Masters: programs and courses
+## Masters: programs, courses and centres
 
 | Method | Path | Permission | What it does |
 |---|---|---|---|
@@ -46,6 +46,11 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/courses` | `masters.create` | Adds a course to a program |
 | PATCH | `/courses/:id` | `masters.edit` | Changes a course, switches it on or off |
 | DELETE | `/courses/:id` | `masters.delete` | Deletes a course not in use |
+| GET | `/centres` | `masters.view` or `batches.view` or `financial_config.view` or `invoices.view` or `payments.view` or `reports.view` or `management_dashboard.view` | Centres, A to Z, with how many batches each has |
+| GET | `/centres/:id` | `masters.view` or `batches.view` | One centre |
+| POST | `/centres` | `masters.create` | Adds a centre by hand (those of the other system are added by its synchronization) |
+| PATCH | `/centres/:id` | `masters.edit` | Changes a centre, switches it on or off. One that comes from the other system can only be switched |
+| DELETE | `/centres/:id` | `masters.delete` | Deletes a centre not in use |
 
 ## Configuration: Annexure types
 
@@ -89,7 +94,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/batches` | `batches.view` | Batches, newest start date first, with their milestones in short |
 | GET | `/batches/:id` | `batches.view` | One batch: its terms, milestones and open API differences |
 | POST | `/batches` | `batches.create` | Creates a batch by hand (manual fallback when the API is not available); it starts as a draft |
-| PATCH | `/batches/:id` | `batches.edit` | Changes a batch. After approval only the name, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason |
+| PATCH | `/batches/:id` | `batches.edit` | Changes a batch. After approval only the name, centre, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason |
 | POST | `/batches/:id/approve` | `batches.approve` | Approves a complete draft. Its financial workflow starts at once when the course has an active financial configuration and milestone set on the start date |
 | POST | `/batches/:id/cancel` | `batches.cancel` | Cancels a batch, with a reason; it stays in the history |
 | DELETE | `/batches/:id` | `batches.delete` | Deletes a draft batch (an approved batch is cancelled instead) |
@@ -185,6 +190,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/dashboard/batches/:id` | `management_dashboard.view_batches` | One batch: quantities, milestones and their configuration, amounts, received, outstanding; payment and quantity history when allowed |
 | GET | `/dashboard/programs` | `management_dashboard.view_programs` | Program-wise overview (§13.4) |
 | GET | `/dashboard/courses` | `management_dashboard.view_programs` | Course-wise overview (§13.5) |
+| GET | `/dashboard/centres` | `management_dashboard.view_programs` | Centre-wise overview: courses, batches, students and amounts; batches without a centre together, last |
 | GET | `/dashboard/quantities` | `management_dashboard.view_quantities` | Student quantity-wise overview (§13.6): original, approved and each configured milestone |
 | GET | `/dashboard/milestones` | `management_dashboard.view_payments` | Milestone-wise payment overview (§13.7) |
 | GET | `/dashboard/receivables` | `management_dashboard.view_receivables` | Upcoming receivables for the next 7 (§13.8) or 30 (§13.9) calendar days; each milestone counted once |

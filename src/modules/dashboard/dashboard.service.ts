@@ -29,6 +29,7 @@ export interface DashboardFilter {
   to?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   batch_id?: string;
   annexure_type_id?: string;
   milestone_code?: string;
@@ -49,6 +50,10 @@ export interface LedgerRow {
   program_name: string;
   course_id: string;
   course_name: string;
+  /* null: no centre is known for the batch. */
+  centre_id: string | null;
+  centre_name: string | null;
+  district_name: string | null;
   annexure_type_id: string;
   annexure_code: string;
   annexure_name: string;
@@ -125,6 +130,7 @@ export async function ledger(f: DashboardFilter, db: Db = database()): Promise<L
   };
   if (f.program_id) add('b.program_id = ?', f.program_id);
   if (f.course_id) add('b.course_id = ?', f.course_id);
+  if (f.centre_id) add('b.centre_id = ?', f.centre_id);
   if (f.batch_id) add('b.id = ?', f.batch_id);
   if (f.annexure_type_id) add('b.annexure_type_id = ?', f.annexure_type_id);
   if (f.milestone_code) add('m.code = ?', f.milestone_code);
@@ -132,7 +138,7 @@ export async function ledger(f: DashboardFilter, db: Db = database()): Promise<L
     `SELECT m.id AS milestone_id, m.batch_id, m.snapshot_id, m.sequence, m.code, m.name, m.percentage::text, m.eligibility_type, m.eligibility_condition,
             m.status, m.not_eligible_reason, m.expected_date, m.invoice_quantity,
             b.name AS batch_name, b.status AS batch_status, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
-            b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.annexure_type_id, a.code AS annexure_code, a.name AS annexure_name,
+            b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.centre_id, ce.name AS centre_name, ce.district_name, b.annexure_type_id, a.code AS annexure_code, a.name AS annexure_name,
             i.id AS invoice_id, i.invoice_number, i.invoice_date, i.due_date, i.quantity AS invoice_qty, i.taxable_amount::text AS inv_taxable,
             i.gst_amount::text AS inv_gst, i.total_amount::text AS inv_total, (${receivedSql('i')})::numeric(14,2)::text AS received
      FROM batch_milestones m
@@ -140,6 +146,7 @@ export async function ledger(f: DashboardFilter, db: Db = database()): Promise<L
      JOIN programs p ON p.id = b.program_id
      JOIN courses c ON c.id = b.course_id
      JOIN annexure_types a ON a.id = b.annexure_type_id
+     LEFT JOIN centres ce ON ce.id = b.centre_id
      LEFT JOIN invoices i ON i.milestone_id = m.id AND i.status = 'ISSUED'
      WHERE ${where.join(' AND ')}
      ORDER BY lower(p.name), lower(c.name), lower(b.name), b.id, m.sequence`,
@@ -175,8 +182,8 @@ export async function ledger(f: DashboardFilter, db: Db = database()): Promise<L
     const row: LedgerRow = {
       milestone_id: r.milestone_id, batch_id: r.batch_id, batch_name: r.batch_name, batch_status: r.batch_status, batch_quantity: r.batch_quantity,
       approved_quantity: r.approved_quantity, start_date: r.start_date, end_date: r.end_date, program_id: r.program_id, program_name: r.program_name,
-      course_id: r.course_id, course_name: r.course_name, annexure_type_id: r.annexure_type_id, annexure_code: r.annexure_code,
-      annexure_name: r.annexure_name, sequence: r.sequence, code: r.code, name: r.name, percentage: r.percentage, eligibility_type: r.eligibility_type,
+      course_id: r.course_id, course_name: r.course_name, centre_id: r.centre_id, centre_name: r.centre_name, district_name: r.district_name,
+      annexure_type_id: r.annexure_type_id, annexure_code: r.annexure_code, annexure_name: r.annexure_name, sequence: r.sequence, code: r.code, name: r.name, percentage: r.percentage, eligibility_type: r.eligibility_type,
       eligibility_condition: r.eligibility_condition, status: invoice ? INVOICED_STATUS[invoice.payment_status] : r.status, not_eligible_reason: r.not_eligible_reason, expected_date: r.expected_date,
       invoice_quantity: r.invoice_quantity,
       invoice,
@@ -217,6 +224,10 @@ export function groupBy<T>(list: T[], key: (x: T) => string): Map<string, T[]> {
   }
   return m;
 }
+
+/* A to Z; what has no centre comes last. */
+export const byCentre = (a: { centre_name: string | null }, b: { centre_name: string | null }) =>
+  a.centre_name === null || b.centre_name === null ? Number(a.centre_name === null) - Number(b.centre_name === null) : a.centre_name.localeCompare(b.centre_name);
 
 export const distinctBatches = (l: LedgerRow[]) => [...groupBy(l, (r) => r.batch_id).values()].map((g) => g[0]!);
 export const studentQuantity = (l: LedgerRow[]) => distinctBatches(l).reduce((a, b) => a + b.batch_quantity, 0);
@@ -300,8 +311,8 @@ export function receivablesOf(l: LedgerRow[], days: number) {
 function ident(r: LedgerRow) {
   return {
     milestone_id: r.milestone_id, batch_id: r.batch_id, batch_name: r.batch_name, program_id: r.program_id, program_name: r.program_name,
-    course_id: r.course_id, course_name: r.course_name, annexure_type_id: r.annexure_type_id, annexure_code: r.annexure_code,
-    annexure_name: r.annexure_name, sequence: r.sequence, milestone_code: r.code, milestone_name: r.name, percentage: r.percentage,
+    course_id: r.course_id, course_name: r.course_name, centre_id: r.centre_id, centre_name: r.centre_name,
+    annexure_type_id: r.annexure_type_id, annexure_code: r.annexure_code, annexure_name: r.annexure_name, sequence: r.sequence, milestone_code: r.code, milestone_name: r.name, percentage: r.percentage,
   };
 }
 
@@ -360,7 +371,7 @@ export const dashboardService = {
       const b = g[0]!;
       return {
         batch_id: b.batch_id, batch_name: b.batch_name, batch_status: b.batch_status, program_id: b.program_id, program_name: b.program_name,
-        course_id: b.course_id, course_name: b.course_name, annexure_code: b.annexure_code, annexure_name: b.annexure_name,
+        course_id: b.course_id, course_name: b.course_name, centre_id: b.centre_id, centre_name: b.centre_name, annexure_code: b.annexure_code, annexure_name: b.annexure_name,
         student_quantity: b.batch_quantity, approved_quantity: b.approved_quantity, ...money3(g),
       };
     });
@@ -376,8 +387,8 @@ export const dashboardService = {
     const invoiceIds = invoiced(l).map((r) => r.invoice!.id);
     return {
       batch: {
-        id: b.batch_id, name: b.batch_name, status: b.batch_status, program_name: b.program_name, course_name: b.course_name, annexure_code: b.annexure_code,
-        annexure_name: b.annexure_name, start_date: b.start_date, end_date: b.end_date, original_quantity: b.batch_quantity, approved_quantity: b.approved_quantity,
+        id: b.batch_id, name: b.batch_name, status: b.batch_status, program_name: b.program_name, course_name: b.course_name, centre_name: b.centre_name, district_name: b.district_name,
+        annexure_code: b.annexure_code, annexure_name: b.annexure_name, start_date: b.start_date, end_date: b.end_date, original_quantity: b.batch_quantity, approved_quantity: b.approved_quantity,
       },
       milestones: l.map((r) => ({
         ...milestoneLine(r),
@@ -428,6 +439,24 @@ export const dashboardService = {
     }));
   },
 
+  /* The same by centre; batches without one are together in a row of their own. */
+  async centres(f: DashboardFilter) {
+    const l = await ledger(f);
+    const window = (await getSettings()).upcoming_window_days;
+    return [...groupBy(l, (r) => r.centre_id ?? '').values()]
+      .map((g) => ({
+        centre_id: g[0]!.centre_id,
+        centre_name: g[0]!.centre_name,
+        district_name: g[0]!.district_name,
+        total_courses: new Set(g.map((r) => r.course_id)).size,
+        total_batches: distinctBatches(g).length,
+        total_student_quantity: studentQuantity(g),
+        ...money3(g),
+        upcoming_receivables: receivablesOf(g, window).totals.expected_payment_amount,
+      }))
+      .sort((a, b) => byCentre(a, b));
+  },
+
   /* §13.6: only the milestone columns that are configured for the batches shown. */
   async quantities(f: DashboardFilter, p: { page: number; limit: number }) {
     const l = await ledger(f);
@@ -437,6 +466,7 @@ export const dashboardService = {
       batch_name: g[0]!.batch_name,
       program_name: g[0]!.program_name,
       course_name: g[0]!.course_name,
+      centre_name: g[0]!.centre_name,
       annexure_code: g[0]!.annexure_code,
       original_quantity: g[0]!.batch_quantity,
       approved_quantity: g[0]!.approved_quantity,
@@ -509,6 +539,9 @@ export const dashboardService = {
       course_outstanding: [...groupBy(l, (r) => r.course_id).values()].map((g) => ({
         course_id: g[0]!.course_id, course_name: g[0]!.course_name, program_name: g[0]!.program_name, outstanding: money3(g).outstanding,
       })),
+      centre_wise: [...groupBy(l, (r) => r.centre_id ?? '').values()]
+        .map((g) => ({ centre_id: g[0]!.centre_id, centre_name: g[0]!.centre_name, district_name: g[0]!.district_name, ...money3(g) }))
+        .sort((a, b) => byCentre(a, b)),
       annexure_wise: [...groupBy(l, (r) => r.annexure_type_id).values()].map((g) => ({ annexure_code: g[0]!.annexure_code, annexure_name: g[0]!.annexure_name, ...money3(g) })),
       milestone_collection: [...groupBy(l, (r) => `${r.annexure_code}:${r.code}`).values()].map((g) => ({
         annexure_code: g[0]!.annexure_code, milestone_code: g[0]!.code, milestone_name: g[0]!.name, ...money3(g),

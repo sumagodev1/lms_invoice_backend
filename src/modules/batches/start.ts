@@ -5,7 +5,7 @@ import { audit } from '../../lib/audit';
 import { displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
 import { notify } from '../automation/notifications.service';
-import { studentsFromSql } from './students';
+import { studentsFromSql } from './source-system';
 
 /*
  * From a started course to its invoices without a step in between (OPEN_QUESTIONS Q-45):
@@ -131,7 +131,7 @@ async function approveStarted(): Promise<{ started: number; waiting: number }> {
     try {
       started += await db.transaction(async (tx) => {
         const b = await one<WaitingBatch & { external_started_at: Date; centre_name: string | null }>(
-          `SELECT ${WAITING_COLUMNS}, b.external_started_at, b.centre_name FROM batches b WHERE b.id = $1 AND b.status = 'DRAFT' AND b.deleted_at IS NULL FOR UPDATE`,
+          `SELECT ${WAITING_COLUMNS}, b.external_started_at, (SELECT ce.name FROM centres ce WHERE ce.id = b.centre_id) AS centre_name FROM batches b WHERE b.id = $1 AND b.status = 'DRAFT' AND b.deleted_at IS NULL FOR UPDATE`,
           [id],
           tx,
         );

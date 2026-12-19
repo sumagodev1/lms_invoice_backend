@@ -2,10 +2,11 @@ import { z } from 'zod';
 import { Api, by } from '../../http/api';
 import { created, ok } from '../../http/respond';
 import { flag, hasChange, idParams, NO_CHANGE, optionalText, queryFlag, sacCode, text, uuid } from '../../http/schemas';
+import { centresService } from './centres.service';
 import { coursesService, programsService } from './masters.service';
 
-/* Programs and Courses. */
-export const mastersApi = new Api('Masters: programs and courses');
+/* Programs, Courses and Centres. */
+export const mastersApi = new Api('Masters: programs, courses and centres');
 
 const programBody = z.object({
   name: text('Program name', 2, 200),
@@ -113,5 +114,57 @@ mastersApi.delete(
   async (c) => {
     await coursesService.remove(by(c), c.params.id);
     ok(c.res, null, 'Course deleted');
+  },
+);
+
+const centreBody = z.object({
+  name: text('Centre name', 1, 200),
+  code: optionalText('Centre code', 60).optional(),
+  district_name: optionalText('District', 200).optional(),
+  is_active: flag('is_active').optional(),
+});
+
+mastersApi.get(
+  '/centres',
+  {
+    auth: 'user',
+    can: ['masters.view', 'batches.view', 'financial_config.view', 'invoices.view', 'payments.view', 'reports.view', 'management_dashboard.view'],
+    summary: 'Centres, A to Z, with how many batches each has',
+    query: z.object({ search: z.string().trim().max(100).optional(), is_active: queryFlag.optional() }).strict(),
+  },
+  async (c) => ok(c.res, await centresService.list(c.query)),
+);
+
+mastersApi.get(
+  '/centres/:id',
+  { auth: 'user', can: ['masters.view', 'batches.view'], summary: 'One centre', params: idParams, notFound: 'Centre not found' },
+  async (c) => ok(c.res, await centresService.get(c.params.id)),
+);
+
+mastersApi.post(
+  '/centres',
+  { auth: 'user', can: 'masters.create', summary: 'Adds a centre by hand (those of the other system are added by its synchronization)', status: 201, body: centreBody.strict() },
+  async (c) => created(c.res, await centresService.create(by(c), c.body), 'Centre added'),
+);
+
+mastersApi.patch(
+  '/centres/:id',
+  {
+    auth: 'user',
+    can: 'masters.edit',
+    summary: 'Changes a centre, switches it on or off. One that comes from the other system can only be switched',
+    params: idParams,
+    notFound: 'Centre not found',
+    body: centreBody.partial().strict().refine(hasChange, NO_CHANGE),
+  },
+  async (c) => ok(c.res, await centresService.update(by(c), c.params.id, c.body), 'Centre saved'),
+);
+
+mastersApi.delete(
+  '/centres/:id',
+  { auth: 'user', can: 'masters.delete', summary: 'Deletes a centre not in use', params: idParams, notFound: 'Centre not found' },
+  async (c) => {
+    await centresService.remove(by(c), c.params.id);
+    ok(c.res, null, 'Centre deleted');
   },
 );

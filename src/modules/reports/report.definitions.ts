@@ -4,6 +4,7 @@ import { MILESTONE_STATUSES } from '../../domain/milestones/types';
 import { daysBetween, today } from '../../lib/dates';
 import { dec } from '../../lib/money';
 import {
+  byCentre,
   distinctBatches,
   groupBy,
   invoiced,
@@ -20,7 +21,7 @@ import { getSettings } from '../settings/settings';
 import type { ReportColumn, ReportDefinition, ReportFilter, ReportRow } from './report.types';
 
 /*
- * The sixteen reports of PRD §15. The invoice, outstanding, overdue and receivable reports are built from the dashboard's ledger
+ * The sixteen reports of PRD §15, and one by centre. The invoice, outstanding, overdue and receivable reports are built from the dashboard's ledger
  * (one row per batch milestone), so a report and the dashboard give the same figures for the same filters. Payments, GST,
  * quantity changes and POs are read from their own records. Nothing here writes.
  */
@@ -28,6 +29,7 @@ const c = {
   program: { key: 'program_name', label: 'Program', type: 'text', weight: 13 },
   course: { key: 'course_name', label: 'Course', type: 'text', weight: 13 },
   batch: { key: 'batch_name', label: 'Batch', type: 'text', weight: 11 },
+  centre: { key: 'centre_name', label: 'Centre', type: 'text', weight: 11 },
   annexure: { key: 'annexure_name', label: 'Annexure', type: 'text', weight: 9 },
   milestone: { key: 'milestone', label: 'Milestone', type: 'text', weight: 14 },
   percentage: { key: 'percentage', label: 'Share %', type: 'percent' },
@@ -53,7 +55,7 @@ const LEDGER_DATE = 'Invoice date (expected date when not invoiced)';
 const toLedger = ({ status, ...f }: ReportFilter): DashboardFilter => ({ ...f, payment_status: status as PaymentStatus | undefined });
 const milestoneName = (code: string, name: string) => `${code} – ${name}`;
 
-const place = (r: LedgerRow) => ({ program_name: r.program_name, course_name: r.course_name, batch_name: r.batch_name, annexure_name: r.annexure_name });
+const place = (r: LedgerRow) => ({ program_name: r.program_name, course_name: r.course_name, batch_name: r.batch_name, centre_name: r.centre_name, annexure_name: r.annexure_name });
 const milestoneOf = (r: LedgerRow) => ({ ...place(r), milestone: milestoneName(r.code, r.name) });
 
 const amounts = (l: LedgerRow[]) => {
@@ -80,13 +82,13 @@ const invoiceRow = (r: LedgerRow): ReportRow => ({
   status: r.invoice!.payment_status,
 });
 const INVOICE_LINE: ReportColumn[] = [
-  c.invoiceNo, c.invoiceDate, c.dueDate, c.program, c.course, c.batch, c.annexure, c.milestone, c.amount, c.received, c.outstanding,
+  c.invoiceNo, c.invoiceDate, c.dueDate, c.program, c.course, c.batch, c.centre, c.annexure, c.milestone, c.amount, c.received, c.outstanding,
 ];
 
 /* The WHERE of the reports read straight from their tables: the filter field → its SQL expression on that query. */
 function conditions(
   f: ReportFilter,
-  on: { program: string; course: string; batch: string; annexure: string; date: string; milestone?: string; status?: string },
+  on: { program: string; course: string; centre: string; batch: string; annexure: string; date: string; milestone?: string; status?: string },
   start: string[] = [],
 ) {
   const where = [...start];
@@ -98,6 +100,7 @@ function conditions(
   };
   add(on.program, '=', f.program_id);
   add(on.course, '=', f.course_id);
+  add(on.centre, '=', f.centre_id);
   add(on.batch, '=', f.batch_id);
   add(on.annexure, '=', f.annexure_type_id);
   add(on.milestone, '=', f.milestone_code);
@@ -106,7 +109,7 @@ function conditions(
   add(on.date, '<=', f.to, '::date');
   return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
 }
-const ON_BATCH = { program: 'b.program_id', course: 'b.course_id', batch: 'b.id', annexure: 'b.annexure_type_id' };
+const ON_BATCH = { program: 'b.program_id', course: 'b.course_id', centre: 'b.centre_id', batch: 'b.id', annexure: 'b.annexure_type_id' };
 
 /* A time as text, and its calendar date, in the app's time zone (from the server's configuration, never from a request). */
 const zone = `'${env.APP_TIMEZONE.replace(/'/g, "''")}'`;
@@ -122,6 +125,7 @@ interface PaymentRecord {
   program_name: string;
   course_name: string;
   batch_name: string;
+  centre_name: string | null;
   annexure_name: string;
   milestone_code: string;
   milestone_name: string;
@@ -136,7 +140,7 @@ interface PaymentRecord {
 }
 function payments(f: ReportFilter, order: string) {
   const w = conditions(f, {
-    program: 'x.program_id', course: 'x.course_id', batch: 'x.batch_id', annexure: 'x.annexure_type_id', milestone: 'x.milestone_code',
+    program: 'x.program_id', course: 'x.course_id', centre: 'x.centre_id', batch: 'x.batch_id', annexure: 'x.annexure_type_id', milestone: 'x.milestone_code',
     status: 'x.status', date: 'x.payment_date',
   });
   return rows<PaymentRecord>(
@@ -152,7 +156,7 @@ const DEFINITIONS: ReportDefinition[] = [
     date: LEDGER_DATE,
     milestone: true,
     statuses: PAYMENT_STATUSES,
-    columns: [c.program, c.course, c.batch, c.annexure, c.students, c.approved, ...AMOUNTS],
+    columns: [c.program, c.course, c.batch, c.centre, c.annexure, c.students, c.approved, ...AMOUNTS],
     run: async (f) => ({
       rows: [...groupBy(await ledger(toLedger(f)), (r) => r.batch_id).values()].map((g) => ({
         ...place(g[0]!),
@@ -197,20 +201,36 @@ const DEFINITIONS: ReportDefinition[] = [
     }),
   },
   {
+    key: 'centre-wise-invoices',
+    title: 'Centre-wise Invoice Report',
+    date: LEDGER_DATE,
+    milestone: true,
+    byCentre: true,
+    statuses: PAYMENT_STATUSES,
+    columns: [c.centre, { key: 'district_name', label: 'District', type: 'text', weight: 11 }, { key: 'courses', label: 'Courses', type: 'int' }, c.batches, c.students, ...AMOUNTS],
+    note: 'A course held at two centres is counted at both, so that column has no total.',
+    run: async (f) => ({
+      rows: [...groupBy(await ledger(toLedger(f)), (r) => r.centre_id ?? '').values()]
+        .map((g) => ({ centre_name: g[0]!.centre_name, district_name: g[0]!.district_name, courses: new Set(g.map((r) => r.course_id)).size, batches: distinctBatches(g).length, student_quantity: studentQuantity(g), ...amounts(g) }))
+        .sort((a, b) => byCentre(a, b))
+        .map((r) => ({ ...r, centre_name: r.centre_name ?? 'Centre not known' })),
+    }),
+  },
+  {
     key: 'student-quantity-wise-invoices',
     title: 'Student Quantity-wise Invoice Report',
     date: LEDGER_DATE,
     milestone: false,
     statuses: PAYMENT_STATUSES,
     /* The milestone columns are added from the batches shown: only those configured (PRD §13.6). */
-    columns: [c.program, c.course, c.batch, c.annexure, { ...c.students, label: 'Original Qty' }, c.approved, c.amount],
+    columns: [c.program, c.course, c.batch, c.centre, c.annexure, { ...c.students, label: 'Original Qty' }, c.approved, c.amount],
     note: 'A milestone quantity is the quantity invoiced, or to be invoiced while there is no invoice. A dash: the batch has no such milestone in this selection.',
     run: async (f) => {
       const l = await ledger(toLedger(f));
       const sequences = [...new Set(l.map((r) => r.sequence))].sort((a, b) => a - b);
       return {
         columns: [
-          c.program, c.course, c.batch, c.annexure, { ...c.students, label: 'Original Qty' }, c.approved,
+          c.program, c.course, c.batch, c.centre, c.annexure, { ...c.students, label: 'Original Qty' }, c.approved,
           ...sequences.map((s): ReportColumn => ({ key: `m${s}_quantity`, label: `M${s} Qty`, type: 'int', total: true })),
           c.amount,
         ],
@@ -249,7 +269,7 @@ const DEFINITIONS: ReportDefinition[] = [
     milestone: true,
     statuses: MILESTONE_STATUSES,
     columns: [
-      c.program, c.course, c.batch, c.annexure, c.milestone, c.percentage, c.quantity, c.dueDate, c.invoiceNo, c.amount, c.received, c.outstanding,
+      c.program, c.course, c.batch, c.centre, c.annexure, c.milestone, c.percentage, c.quantity, c.dueDate, c.invoiceNo, c.amount, c.received, c.outstanding,
       { key: 'expected_amount', label: 'Expected, not invoiced (₹)', type: 'money', total: true }, c.status,
     ],
     note: 'A milestone has an invoice amount or an expected amount, never both. Not Eligible and cancelled milestones have neither.',
@@ -278,7 +298,7 @@ const DEFINITIONS: ReportDefinition[] = [
     statuses: [],
     columns: [
       { key: 'payment_date', label: 'Payment Date', type: 'date' }, { key: 'transaction_number', label: 'Transaction No.', type: 'text', weight: 14 },
-      c.invoiceNo, c.program, c.course, c.batch, c.annexure, c.milestone, { key: 'payment_mode', label: 'Mode', type: 'code' },
+      c.invoiceNo, c.program, c.course, c.batch, c.centre, c.annexure, c.milestone, { key: 'payment_mode', label: 'Mode', type: 'code' },
       { key: 'transaction_reference', label: 'Reference', type: 'text', weight: 12 }, { key: 'amount', label: 'Received (₹)', type: 'money', total: true },
     ],
     note: 'Payments that stand. Reversed payments are in the Payment Transaction History Report.',
@@ -290,6 +310,7 @@ const DEFINITIONS: ReportDefinition[] = [
         program_name: p.program_name,
         course_name: p.course_name,
         batch_name: p.batch_name,
+        centre_name: p.centre_name,
         annexure_name: p.annexure_name,
         milestone: milestoneName(p.milestone_code, p.milestone_name),
         payment_mode: p.payment_mode,
@@ -314,7 +335,7 @@ const DEFINITIONS: ReportDefinition[] = [
     milestone: true,
     statuses: ['EXPECTED_NOT_INVOICED', 'INVOICED_PAYMENT_PENDING', 'PARTIALLY_PAID'],
     columns: [
-      { key: 'due_date', label: 'Expected Due Date', type: 'date' }, c.program, c.course, c.batch, c.annexure, c.milestone, c.quantity, c.taxable, c.gst,
+      { key: 'due_date', label: 'Expected Due Date', type: 'date' }, c.program, c.course, c.batch, c.centre, c.annexure, c.milestone, c.quantity, c.taxable, c.gst,
       { key: 'total_amount', label: 'Total (₹)', type: 'money', total: true },
       { key: 'expected_payment', label: 'Expected Payment (₹)', type: 'money', total: true }, { ...c.status, weight: 12 },
     ],
@@ -335,6 +356,7 @@ const DEFINITIONS: ReportDefinition[] = [
             program_name: x.program_name,
             course_name: x.course_name,
             batch_name: x.batch_name,
+            centre_name: x.centre_name,
             annexure_name: x.annexure_name,
             milestone: milestoneName(x.milestone_code, x.milestone_name),
             quantity: x.expected_student_quantity,
@@ -418,7 +440,7 @@ const DEFINITIONS: ReportDefinition[] = [
     milestone: true,
     statuses: [],
     columns: [
-      { key: 'changed_at', label: 'Changed At', type: 'datetime' }, c.program, c.course, c.batch, c.annexure, c.milestone,
+      { key: 'changed_at', label: 'Changed At', type: 'datetime' }, c.program, c.course, c.batch, c.centre, c.annexure, c.milestone,
       { key: 'previous_quantity', label: 'Previous Qty', type: 'int' }, { key: 'new_quantity', label: 'New Qty', type: 'int' },
       { key: 'previous_total', label: 'Previous Amount (₹)', type: 'money' }, { key: 'new_total', label: 'New Amount (₹)', type: 'money' },
       { key: 'difference', label: 'Difference (₹)', type: 'money', total: true }, { key: 'above_limit', label: 'Above Limit', type: 'text', weight: 6 },
@@ -428,7 +450,7 @@ const DEFINITIONS: ReportDefinition[] = [
       const w = conditions(f, { ...ON_BATCH, milestone: 'm.code', date: localDate('q.changed_at') });
       return {
         rows: await rows<ReportRow>(
-          `SELECT ${localTime('q.changed_at')} AS changed_at, p.name AS program_name, c.name AS course_name, b.name AS batch_name, a.name AS annexure_name,
+          `SELECT ${localTime('q.changed_at')} AS changed_at, p.name AS program_name, c.name AS course_name, b.name AS batch_name, ce.name AS centre_name, a.name AS annexure_name,
                   m.code || ' – ' || m.name AS milestone, q.previous_quantity, q.new_quantity, q.previous_total::text, q.new_total::text,
                   (q.new_total - q.previous_total)::text AS difference, CASE WHEN q.exceeds_limit THEN 'Yes' ELSE 'No' END AS above_limit,
                   q.reason, coalesce(u.name, 'System') AS changed_by
@@ -438,6 +460,7 @@ const DEFINITIONS: ReportDefinition[] = [
            JOIN programs p ON p.id = b.program_id
            JOIN courses c ON c.id = b.course_id
            JOIN annexure_types a ON a.id = b.annexure_type_id
+           LEFT JOIN centres ce ON ce.id = b.centre_id
            LEFT JOIN users u ON u.id = q.changed_by
            ${w.sql} ORDER BY q.changed_at DESC, q.id DESC`,
           w.params,
@@ -453,7 +476,7 @@ const DEFINITIONS: ReportDefinition[] = [
     statuses: ['ACTIVE', 'REVERSED', 'REVERSAL'],
     columns: [
       { key: 'transaction_number', label: 'Transaction No.', type: 'text', weight: 14 }, { key: 'payment_date', label: 'Date', type: 'date' },
-      { ...c.status, weight: 8 }, c.invoiceNo, c.batch, c.milestone, { key: 'amount', label: 'Amount (₹)', type: 'money', total: true },
+      { ...c.status, weight: 8 }, c.invoiceNo, c.batch, c.centre, c.milestone, { key: 'amount', label: 'Amount (₹)', type: 'money', total: true },
       { key: 'previous_outstanding', label: 'Outstanding Before (₹)', type: 'money' }, { key: 'new_outstanding', label: 'Outstanding After (₹)', type: 'money' },
       { key: 'payment_mode', label: 'Mode', type: 'code' }, { key: 'transaction_reference', label: 'Reference', type: 'text', weight: 11 },
       { key: 'reason', label: 'Reason', type: 'text', weight: 14 }, { key: 'added_by', label: 'Added By', type: 'text', weight: 10 },
@@ -467,6 +490,7 @@ const DEFINITIONS: ReportDefinition[] = [
         status: p.status,
         invoice_number: p.invoice_number,
         batch_name: p.batch_name,
+        centre_name: p.centre_name,
         milestone: milestoneName(p.milestone_code, p.milestone_name),
         amount: p.entry_type === 'REVERSAL' ? dec(p.amount).negated().toFixed(2) : p.amount,
         previous_outstanding: p.previous_outstanding,
@@ -486,7 +510,7 @@ const DEFINITIONS: ReportDefinition[] = [
     milestone: false,
     statuses: ['ISSUED', 'CANCELLED'],
     columns: [
-      { key: 'po_number', label: 'PO No.', type: 'text', weight: 14 }, { key: 'po_date', label: 'PO Date', type: 'date' }, c.program, c.course, c.batch,
+      { key: 'po_number', label: 'PO No.', type: 'text', weight: 14 }, { key: 'po_date', label: 'PO Date', type: 'date' }, c.program, c.course, c.batch, c.centre,
       c.annexure, { key: 'template', label: 'Template', type: 'text', weight: 11 }, { key: 'quantity', label: 'Quantity', type: 'int' }, c.taxable, c.gst,
       { key: 'total_amount', label: 'PO Amount (₹)', type: 'money', total: true }, { ...c.status, weight: 8 },
       { key: 'generated_by', label: 'Generated By', type: 'text', weight: 10 }, { key: 'cancel_reason', label: 'Cancel Reason', type: 'text', weight: 12 },
@@ -496,7 +520,7 @@ const DEFINITIONS: ReportDefinition[] = [
       const w = conditions(f, { ...ON_BATCH, status: 'po.status', date: 'po.po_date' });
       return {
         rows: await rows<ReportRow>(
-          `SELECT po.po_number, po.po_date, p.name AS program_name, c.name AS course_name, b.name AS batch_name, a.name AS annexure_name,
+          `SELECT po.po_number, po.po_date, p.name AS program_name, c.name AS course_name, b.name AS batch_name, ce.name AS centre_name, a.name AS annexure_name,
                   t.name || ' v' || po.template_version AS template, po.quantity, po.taxable_amount::text, po.gst_amount::text, po.total_amount::text,
                   po.status, u.name AS generated_by, po.cancel_reason
            FROM purchase_orders po
@@ -505,6 +529,7 @@ const DEFINITIONS: ReportDefinition[] = [
            JOIN courses c ON c.id = b.course_id
            JOIN annexure_types a ON a.id = b.annexure_type_id
            JOIN po_templates t ON t.id = po.template_id
+           LEFT JOIN centres ce ON ce.id = b.centre_id
            LEFT JOIN users u ON u.id = po.created_by
            ${w.sql} ORDER BY po.po_date DESC, po.created_at DESC`,
           w.params,
@@ -519,7 +544,7 @@ const DEFINITIONS: ReportDefinition[] = [
     milestone: true,
     statuses: [],
     columns: [
-      c.program, c.course, c.batch, c.annexure, c.milestone, c.percentage, c.quantity, { key: 'expected_date', label: 'Expected Date', type: 'date' },
+      c.program, c.course, c.batch, c.centre, c.annexure, c.milestone, c.percentage, c.quantity, { key: 'expected_date', label: 'Expected Date', type: 'date' },
       { key: 'reason', label: 'Reason', type: 'text', weight: 22 }, { key: 'marked_by', label: 'Marked By', type: 'text', weight: 10 },
       { key: 'marked_at', label: 'Marked At', type: 'datetime' },
     ],
@@ -528,7 +553,7 @@ const DEFINITIONS: ReportDefinition[] = [
       const w = conditions(f, { ...ON_BATCH, milestone: 'm.code', date: localDate('m.not_eligible_at') }, ["m.status = 'NOT_ELIGIBLE'", 'b.deleted_at IS NULL']);
       return {
         rows: await rows<ReportRow>(
-          `SELECT p.name AS program_name, c.name AS course_name, b.name AS batch_name, a.name AS annexure_name, m.code || ' – ' || m.name AS milestone,
+          `SELECT p.name AS program_name, c.name AS course_name, b.name AS batch_name, ce.name AS centre_name, a.name AS annexure_name, m.code || ' – ' || m.name AS milestone,
                   m.percentage::text, m.invoice_quantity AS quantity, m.expected_date, m.not_eligible_reason AS reason,
                   coalesce(u.name, 'System') AS marked_by, ${localTime('m.not_eligible_at')} AS marked_at
            FROM batch_milestones m
@@ -536,6 +561,7 @@ const DEFINITIONS: ReportDefinition[] = [
            JOIN programs p ON p.id = b.program_id
            JOIN courses c ON c.id = b.course_id
            JOIN annexure_types a ON a.id = b.annexure_type_id
+           LEFT JOIN centres ce ON ce.id = b.centre_id
            LEFT JOIN users u ON u.id = m.not_eligible_by
            ${w.sql} ORDER BY lower(p.name), lower(c.name), lower(b.name), m.sequence`,
           w.params,

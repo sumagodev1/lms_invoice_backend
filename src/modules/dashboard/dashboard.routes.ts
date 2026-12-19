@@ -18,6 +18,7 @@ const filters = {
   to: isoDate('To').optional(),
   program_id: uuid.optional(),
   course_id: uuid.optional(),
+  centre_id: uuid.optional(),
   batch_id: uuid.optional(),
   annexure_type_id: uuid.optional(),
   milestone_code: z.string().trim().toUpperCase().max(10).optional(),
@@ -88,6 +89,15 @@ dashboardApi.get(
   async (c) => {
     dashboard(c);
     ok(c.res, await dashboardService.courses(c.query));
+  },
+);
+
+dashboardApi.get(
+  '/dashboard/centres',
+  { auth: 'user', can: 'management_dashboard.view_programs', summary: 'Centre-wise overview: courses, batches, students and amounts; batches without a centre together, last', query: filterQuery },
+  async (c) => {
+    dashboard(c);
+    ok(c.res, await dashboardService.centres(c.query));
   },
 );
 

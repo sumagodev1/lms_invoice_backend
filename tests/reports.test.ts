@@ -3,7 +3,7 @@ import type request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
 import { renderReportWorkbook } from '../src/excel/report';
-import { fitSize, openDoc } from '../src/pdf/kit';
+import { columnWidths, fitSize, openDoc } from '../src/pdf/kit';
 import { EXPORT_LIMIT } from '../src/modules/reports/reports.service';
 import { approvedBatch, createTestContext, milestonesOf, type TestContext } from './helpers/app';
 
@@ -17,6 +17,7 @@ import { approvedBatch, createTestContext, milestonesOf, type TestContext } from
  */
 let t: TestContext;
 let A: { batchId: string; programId: string; courseId: string };
+let centre: { id: string };
 let B: { batchId: string; programId: string; courseId: string };
 
 type Body = { data: Record<string, string | number | null>[]; meta: Record<string, never> & { total: number; totals: Record<string, string | number>; columns: { key: string; label: string }[]; filters: { label: string; value: string }[] } };
@@ -55,7 +56,8 @@ beforeAll(async () => {
   await must(t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
   await must(t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' }));
   const other = await must(t.as('super').post('/clients', { name: 'Other State Client', billing_address: '3 Test Street, Bengaluru', state: 'Karnataka', state_code: '29' }));
-  A = await approvedBatch(t, 'ANNEXURE_2', { client_id: other.id });
+  centre = await must(t.as('super').post('/centres', { name: 'Test Centre Pune', code: 'TC-1', district_name: 'Pune' }));
+  A = await approvedBatch(t, 'ANNEXURE_2', { client_id: other.id, centre_id: centre.id });
   B = await approvedBatch(t, 'ANNEXURE_1');
 
   const template = await must(
@@ -86,7 +88,7 @@ describe('access', () => {
   it('the screen needs reports.view, a file needs reports.export too', async () => {
     const list = await t.as('user').get('/reports');
     expect(list.status).toBe(200);
-    expect(list.body.data).toHaveLength(16);
+    expect(list.body.data).toHaveLength(17);
     expect((await t.as('payment').get('/reports/gst-summary')).status).toBe(200);
     expect((await t.as('user').get('/reports/gst-summary/export?format=xlsx')).status).toBe(403);
     expect((await t.as('payment').get('/reports/gst-summary/export?format=pdf')).status).toBe(403);
@@ -109,10 +111,10 @@ describe('access', () => {
   });
 });
 
-describe('the sixteen reports (PRD §15)', () => {
+describe('the sixteen reports (PRD §15), and the one by centre', () => {
   it('1–3, 5: batch, program, course and Annexure-wise add up to the same invoices', async () => {
     const totals = { invoices: 2, taxable_amount: '251694.92', gst_amount: '45305.08', invoice_amount: '297000.00', received: '70000.00', outstanding: '227000.00' };
-    for (const key of ['batch-wise-invoices', 'program-wise-invoices', 'course-wise-invoices', 'annexure-wise-invoices']) {
+    for (const key of ['batch-wise-invoices', 'program-wise-invoices', 'course-wise-invoices', 'centre-wise-invoices', 'annexure-wise-invoices']) {
       const r = await report(key);
       expect(r.data, key).toHaveLength(2);
       expect(r.meta.totals, key).toMatchObject({ ...totals, student_quantity: 60 });
@@ -125,9 +127,28 @@ describe('the sixteen reports (PRD §15)', () => {
     expect(one.meta.filters.map((f) => f.label)).toEqual(['As on', 'Program']);
   });
 
+  it('by centre: what each is invoiced, what has no centre in a row of its own, and every report for one centre', async () => {
+    const r = await report('centre-wise-invoices');
+    expect(r.data.map((x) => [x.centre_name, x.district_name, x.batches, x.invoice_amount, x.received])).toEqual([
+      ['Test Centre Pune', 'Pune', 1, '120000.00', '70000.00'],
+      ['Centre not known', null, 1, '177000.00', '0.00'],
+    ]);
+    for (const { key } of (await t.as('management').get('/reports')).body.data as { key: string }[]) {
+      const all = await report(key);
+      const here = await report(key, `?centre_id=${centre.id}`);
+      expect(here.meta.filters.map((f) => `${f.label}: ${f.value}`), key).toContain('Centre: Test Centre Pune');
+      expect(here.data.length, key).toBeLessThanOrEqual(all.data.length);
+      for (const row of here.data) if ('centre_name' in row) expect(row.centre_name, key).toBe('Test Centre Pune');
+    }
+    expect((await report('batch-wise-invoices', `?centre_id=${centre.id}`)).data).toMatchObject([{ invoice_amount: '120000.00' }]);
+    /* The column is there when a batch of the report has a centre, and not otherwise. */
+    expect((await report('batch-wise-invoices')).meta.columns.map((x) => x.label)).toContain('Centre');
+    expect((await report('batch-wise-invoices', `?batch_id=${B.batchId}`)).meta.columns.map((x) => x.label)).not.toContain('Centre');
+  });
+
   it('4: student quantities, with a column for each configured milestone only', async () => {
     const r = await report('student-quantity-wise-invoices');
-    expect(r.meta.columns.map((x) => x.label)).toEqual(['Program', 'Course', 'Batch', 'Annexure', 'Original Qty', 'Approved Qty', 'M1 Qty', 'M2 Qty', 'M3 Qty', 'M4 Qty', 'Invoice Amount (₹)']);
+    expect(r.meta.columns.map((x) => x.label)).toEqual(['Program', 'Course', 'Batch', 'Centre', 'Annexure', 'Original Qty', 'Approved Qty', 'M1 Qty', 'M2 Qty', 'M3 Qty', 'M4 Qty', 'Invoice Amount (₹)']);
     const b = r.data.find((x) => x.annexure_name === 'Annexure 1')!;
     expect([b.m1_quantity, b.m2_quantity, b.m3_quantity, b.m4_quantity]).toEqual([30, 28, 30, null]);
     expect((await report('student-quantity-wise-invoices', `?batch_id=${B.batchId}`)).meta.columns.filter((x) => /^M\d/.test(x.label))).toHaveLength(3);
@@ -247,11 +268,13 @@ describe('export', () => {
     const at = lines.findIndex((r) => r.getCell(1).value === 'Payment Date');
     const [first, second, total] = [lines[at + 1]!, lines[at + 2]!, lines[at + 3]!];
     expect(first.getCell(1).value).toEqual(new Date('2027-02-16T00:00:00Z'));
-    expect([first.getCell(11).value, second.getCell(11).value, total.getCell(11).value]).toEqual([50000, 20000, 70000]);
+    const received = (lines[at]!.values as unknown[]).indexOf('Received (₹)');
+    expect([first.getCell(received).value, second.getCell(received).value, total.getCell(received).value]).toEqual([50000, 20000, 70000]);
     expect(total.getCell(1).value).toBe('TOTAL');
     /* A reference that looks like a formula is written as text. */
-    expect(first.getCell(10).value).toBe('=HYPERLINK("x")');
-    expect(first.getCell(10).type).toBe(ExcelJS.ValueType.String);
+    const reference = first.getCell(received - 1);
+    expect(reference.value).toBe('=HYPERLINK("x")');
+    expect(reference.type).toBe(ExcelJS.ValueType.String);
   });
 
   it('keeps paise exactly up to the largest amount the database holds', async () => {
@@ -270,6 +293,17 @@ describe('export', () => {
     const size = fitSize(doc, '99,99,99,99,999.99', 45, 'B', 8);
     expect(size).toBeLessThan(8);
     expect(doc.font('B').fontSize(size).widthOfString('99,99,99,99,999.99')).toBeLessThanOrEqual(45.001);
+  });
+
+  it('a PDF never breaks a date or a word of a heading either: the wide columns give way', () => {
+    const { doc } = openDoc({ title: 'x', layout: 'landscape' });
+    const text = { label: 'Program', weight: 60 };
+    const day = { label: 'Due Date', weight: 1, whole: true };
+    const [a, b] = columnWidths(doc, [text, day], [['Any', '19/12/2026']], 8, 300);
+    expect(b! - 8).toBeGreaterThanOrEqual(doc.font('R').fontSize(8).widthOfString('19/12/2026'));
+    expect(a! + b!).toBeCloseTo(300, 6);
+    /* Wide enough already: as the weights say. */
+    expect(columnWidths(doc, [text, { ...day, weight: 60 }], [['Any', '19/12/2026']], 8, 300)).toEqual([150, 150]);
   });
 
   it('refuses a report above the limit of the format, and says what to do', async () => {

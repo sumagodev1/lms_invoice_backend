@@ -70,9 +70,30 @@ export interface Column {
   /* Share of the table's width. */
   weight: number;
   align?: 'left' | 'right' | 'center';
+  /* A date or a count: never broken inside a word, so the column takes what it needs from the others. */
+  whole?: boolean;
 }
 
 const PAD = 3.5;
+
+/* The widths of the columns by their weight; a `whole` one is at least as wide as its longest word, heading included. */
+export function columnWidths(doc: Doc, columns: Column[], rows: string[][], size: number, w: number): number[] {
+  const total = columns.reduce((a, c) => a + c.weight, 0);
+  const widths = columns.map((c) => (c.weight / total) * w);
+  const longest = (texts: string[]) => texts.flatMap((t) => t.split(/\s+/)).reduce((a, t) => (t.length > a.length ? t : a), '');
+  const needed = columns.map((c, i) => {
+    if (!c.whole) return 0;
+    const cell = doc.font('R').fontSize(size).widthOfString(longest(rows.map((r) => r[i] ?? '')));
+    const label = Math.max(...c.label.split(/\s+/).map((t) => doc.font('B').fontSize(size).widthOfString(t)));
+    return Math.max(cell, label) + PAD * 2 + 1;
+  });
+  const missing = widths.map((x, i) => Math.max(0, needed[i]! - x));
+  const giving = widths.reduce((a, x, i) => a + (columns[i]!.whole ? 0 : x), 0);
+  const taken = missing.reduce((a, x) => a + x, 0);
+  /* Too many columns for the page: it stays as the weights say. */
+  if (!taken || taken > giving / 2) return widths;
+  return widths.map((x, i) => (columns[i]!.whole ? x + missing[i]! : x - (x / giving) * taken));
+}
 
 /* The size at which `text` fits on one line of `available` points: `size`, or smaller when it is too wide. */
 export function fitSize(doc: Doc, text: string, available: number, font: 'R' | 'B', size: number): number {
@@ -85,8 +106,7 @@ export function table(doc: Doc, columns: Column[], rows: string[][], opts: { bol
   const size = opts.size ?? 8.5;
   const x0 = left(doc);
   const w = width(doc);
-  const total = columns.reduce((a, c) => a + c.weight, 0);
-  const widths = columns.map((c) => (c.weight / total) * w);
+  const widths = columnWidths(doc, columns, rows, size, w);
   /* A number is never broken over two lines (12,34,56,789.0 / 0 reads as another amount): it is printed smaller instead. */
   const sizeOf = (cell: string, i: number, font: 'R' | 'B') =>
     columns[i]!.align === 'right' && cell && !/\s/.test(cell) ? fitSize(doc, cell, widths[i]! - PAD * 2 - 0.5, font, size) : size;

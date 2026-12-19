@@ -105,7 +105,9 @@ describe('versions made at the same moment', () => {
 function recordLocks(db: Database): { db: Database; transactions: string[][] } {
   const transactions: string[][] = [];
   const note = (seen: string[], sql: string) => {
-    const s = sql.replace(/\s+/g, ' ').trim();
+    let s = sql.replace(/\s+/g, ' ').trim();
+    /* A select inside the statement locks nothing: only its own FROM counts. */
+    while (/\([^()]*\)/.test(s)) s = s.replace(/\([^()]*\)/g, '');
     const table = /FOR UPDATE/.test(s) ? /\bFROM ([a-z_]+)/.exec(s)?.[1] : /^UPDATE ([a-z_]+)/.exec(s)?.[1];
     if (table) seen.push(table);
   };

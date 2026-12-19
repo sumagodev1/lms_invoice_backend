@@ -32,6 +32,8 @@ interface PoRow {
   program_name: string;
   course_id: string;
   course_name: string;
+  centre_id: string | null;
+  centre_name: string | null;
   annexure_code: string;
   annexure_name: string;
   quantity: number;
@@ -52,7 +54,7 @@ interface PoRow {
 }
 
 const SELECT = `SELECT po.id, po.po_number, po.po_date, po.status, po.batch_id, b.name AS batch_name, b.program_id, p.name AS program_name,
-    b.course_id, c.name AS course_name, a.code AS annexure_code, a.name AS annexure_name, po.quantity, po.taxable_amount::text,
+    b.course_id, c.name AS course_name, b.centre_id, ce.name AS centre_name, a.code AS annexure_code, a.name AS annexure_name, po.quantity, po.taxable_amount::text,
     po.gst_amount::text, po.total_amount::text, po.template_id, t.code AS template_code, t.name AS template_name, po.template_version_id,
     po.template_version, po.document_id, po.created_at, uc.name AS created_by_name, po.cancelled_at, ux.name AS cancelled_by_name,
     po.cancel_reason
@@ -62,6 +64,7 @@ const SELECT = `SELECT po.id, po.po_number, po.po_date, po.status, po.batch_id, 
   JOIN courses c ON c.id = b.course_id
   JOIN annexure_types a ON a.id = b.annexure_type_id
   JOIN po_templates t ON t.id = po.template_id
+  LEFT JOIN centres ce ON ce.id = b.centre_id
   LEFT JOIN users uc ON uc.id = po.created_by
   LEFT JOIN users ux ON ux.id = po.cancelled_by`;
 
@@ -71,6 +74,7 @@ export interface PoQuery {
   search?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   batch_id?: string;
   annexure_type_id?: string;
   status?: 'ISSUED' | 'CANCELLED';
@@ -99,6 +103,7 @@ export const purchaseOrdersService = {
     if (q.search) add("(po.po_number ILIKE '%' || ? || '%' OR b.name ILIKE '%' || ? || '%')", q.search);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
+    if (q.centre_id) add('b.centre_id = ?', q.centre_id);
     if (q.batch_id) add('po.batch_id = ?', q.batch_id);
     if (q.annexure_type_id) add('b.annexure_type_id = ?', q.annexure_type_id);
     if (q.status) add('po.status = ?', q.status);

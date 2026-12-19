@@ -15,6 +15,7 @@ export const BATCH_FIELDS = {
   PROGRAM: 'Program',
   COURSE: 'Course',
   BATCH: 'Batch',
+  CENTRE: 'Centre',
   ANNEXURE: 'Annexure type',
   BATCH_QUANTITY: 'Batch quantity',
   APPROVED_QUANTITY: 'Approved candidates',
@@ -61,6 +62,8 @@ export interface PoBatch {
   id: string;
   name: string;
   external_id: string | null;
+  /* Missing on POs generated before centres were kept. */
+  centre_name?: string | null;
   client_po_number: string | null;
   batch_quantity: number;
   approved_quantity: number | null;
@@ -178,6 +181,8 @@ export function batchFieldValue(c: Pick<PoContent, 'batch' | 'program' | 'course
       return c.course.code ? `${c.course.name} (${c.course.code})` : c.course.name;
     case 'BATCH':
       return c.batch.name;
+    case 'CENTRE':
+      return c.batch.centre_name ?? '-';
     case 'ANNEXURE':
       return c.annexure.name;
     case 'BATCH_QUANTITY':

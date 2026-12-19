@@ -33,6 +33,7 @@ export interface DescriptionInput {
   program: string;
   course: string;
   batch: string;
+  centre: string | null;
   annexure: string;
   milestone: MilestoneTerms;
   duration: string | null;
@@ -128,6 +129,7 @@ export const describeWith = (format: string, d: DescriptionInput): string =>
     PROGRAM: d.program,
     COURSE: d.course,
     BATCH: d.batch,
+    CENTRE: d.centre,
     ANNEXURE: d.annexure,
     MILESTONE_NO: String(d.milestone.sequence),
     MILESTONE_CODE: d.milestone.code,

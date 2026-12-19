@@ -39,6 +39,7 @@ export interface PaymentQuery {
   search?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   batch_id?: string;
   annexure_type_id?: string;
   invoice_id?: string;
@@ -234,6 +235,7 @@ export const paymentsService = {
       );
     if (q.program_id) add('x.program_id = ?', q.program_id);
     if (q.course_id) add('x.course_id = ?', q.course_id);
+    if (q.centre_id) add('x.centre_id = ?', q.centre_id);
     if (q.batch_id) add('x.batch_id = ?', q.batch_id);
     if (q.annexure_type_id) add('x.annexure_type_id = ?', q.annexure_type_id);
     if (q.invoice_id) add('x.invoice_id = ?', q.invoice_id);

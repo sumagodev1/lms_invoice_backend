@@ -127,6 +127,10 @@ async function main() {
   });
   await call('super', 'POST', `/po-template-versions/${template.versions[0]!.id}/activate`, {});
 
+  /* Pune is also a centre of IPP below, with the same code: it becomes that one. */
+  const pune = (await call('super', 'POST', '/centres', { name: 'Pune Centre', code: 'PUNE', district_name: 'Pune' })).id;
+  const nagpur = (await call('super', 'POST', '/centres', { name: 'Nagpur Centre', code: 'NAGPUR', district_name: 'Nagpur' })).id;
+
   const batch = async (code: string, name: string, n: 1 | 2, quantity: number, start: number, end: number, over: object = {}) =>
     (await call('admin', 'POST', '/batches', { program_id: courses[code]!.program, course_id: courses[code]!.id, name, batch_quantity: quantity, approved_quantity: quantity, start_date: day(start), end_date: day(end), annexure_type_id: annexure(n), ...over })).id;
   const approve = (id: string) => call('admin', 'POST', `/batches/${id}/approve`);
@@ -141,7 +145,7 @@ async function main() {
 
   /* FSD-001: M1 paid in parts (one entry corrected), M2 partly paid, M3 waiting for placement. */
   on(-35);
-  const fsd = await batch('FSD', 'FSD-001', 1, 30, -35, -5);
+  const fsd = await batch('FSD', 'FSD-001', 1, 30, -35, -5, { centre_id: pune });
   await approve(fsd);
   await po(fsd);
   await verify(fsd, 'COMMENCEMENT', -35);
@@ -164,7 +168,7 @@ async function main() {
 
   /* PY-002: Annexure 2, M1 invoiced and pending, M2 coming up. */
   on(-35);
-  const py = await batch('PY', 'PY-002', 2, 25, -35, 10);
+  const py = await batch('PY', 'PY-002', 2, 25, -35, 10, { centre_id: pune });
   await approve(py);
   await po(py);
   on(-12);
@@ -173,7 +177,7 @@ async function main() {
 
   /* DA-003: M1 partly paid and overdue. */
   on(-35);
-  const da = await batch('DA', 'DA-003', 1, 20, -35, 25);
+  const da = await batch('DA', 'DA-003', 1, 20, -35, 25, { centre_id: nagpur });
   await approve(da);
   await po(da);
   await verify(da, 'COMMENCEMENT', -35);
@@ -183,7 +187,7 @@ async function main() {
 
   /* CC-004: running, nothing due yet. */
   on(-10);
-  const cc = await batch('CC', 'CC-004', 2, 40, -10, 50, { approved_quantity: 38 });
+  const cc = await batch('CC', 'CC-004', 2, 40, -10, 50, { approved_quantity: 38, centre_id: nagpur });
   await approve(cc);
 
   /* DM-005: ready to invoice. DM-006: its commencement waits for approval. */
@@ -251,34 +255,39 @@ async function main() {
   const web = { id: 'd0000000-0000-4000-8000-000000000001', code: 'WEB_DEV', name: 'Web Development' };
   const java = { id: 'd0000000-0000-4000-8000-000000000002', code: 'JAVA', name: 'Java Programming' };
   const webNashik = { id: 'd0000000-0000-4000-8000-000000000003', code: 'WEB_DEV_2', name: 'Web Development' };
-  const started = (n: number, c: typeof web, centre: string, start: number, size: number, students: number) => ({
+  const office = { id: 'd0000000-0000-4000-8000-000000000004', code: 'OFFICE', name: 'Office Automation' };
+  const started = (n: number, c: typeof web, centre: string, start: number, size: number, students: number, end = start + 90) => ({
     id: `e0000000-0000-4000-8000-00000000000${n}`, code: `IPP-B-000${n}`, name: `IPP ${c.code} ${n}`, status: 'ONGOING', program: { code: 'IPP', name: '3 Month Internship Placement Program' }, course: c,
     centre: { id: `c-${centre}`, code: centre.toUpperCase(), name: `${centre} Centre` }, district: { id: `d-${centre}`, name: centre }, size, students,
-    start_date: day(start), end_date: day(start + 90), started_at: `${day(start)}T04:30:00.000Z`, ended_at: null, updated_at: `${day(start)}T04:30:00.000Z`,
+    start_date: day(start), end_date: day(end), started_at: `${day(start)}T04:30:00.000Z`, ended_at: null, updated_at: `${day(start)}T04:30:00.000Z`,
   });
-  const ipp: object[] = [started(1, web, 'Pune', -15, 30, 28), started(2, java, 'Pune', 0, 25, 25)];
+  /* Office Automation runs by Annexure 1 (40% on completion): both were planned to end yesterday, 4 is ended below, 5 by nobody yet. */
+  const ipp: object[] = [started(1, web, 'Pune', -15, 30, 28), started(2, java, 'Pune', 0, 25, 25), started(4, office, 'Nashik', -30, 30, 26, -1), started(5, office, 'Pune', -30, 20, 20, -1)];
   const ippApi = http.createServer((_q, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ success: true, status: 200, message: 'Data retrieved successfully', data: ipp, meta: { total: ipp.length } }));
   });
   await new Promise<void>((resolve) => ippApi.listen(0, '127.0.0.1', resolve));
   const ippConfig = await call('super', 'POST', '/api-configs', {
-    name: 'Demo IPP started batches', base_url: `http://127.0.0.1:${(ippApi.address() as AddressInfo).port}`, endpoint: '/api/v1/ipp/integrations/invoicing/batches', records_path: 'data', auth_type: 'BEARER',
+    name: 'IPP', base_url: `http://127.0.0.1:${(ippApi.address() as AddressInfo).port}`, endpoint: '/api/v1/ipp/integrations/invoicing/batches', records_path: 'data', auth_type: 'BEARER',
     credentials: { token: 'demo-only-key-0123456789-0123456789' }, request_params: { started_from: day(-60) },
     field_mapping: {
       external_id: 'id', batch_code: 'code', name: 'name', program_code: 'program.code', program_name: 'program.name', course_external_id: 'course.id', course_code: 'course.code', course_name: 'course.name',
-      centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name', batch_quantity: 'size', approved_quantity: 'students', start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
+      centre_external_id: 'centre.id', centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name', batch_quantity: 'size', approved_quantity: 'students', start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
     },
     sync_frequency_minutes: 1, auto_start: true, is_enabled: true,
   });
   await call('super', 'POST', `/api-configs/${ippConfig.id}/sync`);
   /* Web Development is configured, so its batch goes on by itself; Java waits; the second Web Development has to be confirmed. */
-  const webCourse = (await call<(Json & { name: string })[]>('super', 'GET', '/courses')).find((c) => c.name === web.name)!;
-  const webFee = await call('super', 'POST', '/financial-configs', { course_id: webCourse.id, annexure_type_id: third.id, fee_per_student: '15000.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
-  await call('super', 'POST', `/financial-configs/${webFee.id}/activate`, {});
+  const all = await call<(Json & { name: string })[]>('super', 'GET', '/courses');
+  for (const [there, annexure_type_id, fee_per_student] of [[web, third.id, '15000.00'], [office, annexure(1), '9000.00']] as const) {
+    const fee = await call('super', 'POST', '/financial-configs', { course_id: all.find((c) => c.name === there.name)!.id, annexure_type_id, fee_per_student, fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
+    await call('super', 'POST', `/financial-configs/${fee.id}/activate`, {});
+  }
   ipp.push(started(3, webNashik, 'Nashik', -1, 30, 30));
-  /* One student fewer there: taken over here, with a log row by the system. */
+  /* One student fewer there: taken over here, with a log row by the system. Batch 4 is ended, a day later than planned. */
   ipp[0] = { ...ipp[0], students: 27 };
+  ipp[2] = { ...ipp[2], status: 'ENDED', end_date: day(0), ended_at: `${day(0)}T03:30:00.000Z` };
   await call('super', 'POST', `/api-configs/${ippConfig.id}/sync`);
 
   setToday(null);

@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import { database, json, one, rows, type Db } from '../../db/database';
+import { onBatchEnd } from '../../domain/milestones/dates';
+import { refreshBatch } from '../../domain/milestones/engine';
+import type { MilestoneTerms } from '../../domain/milestones/types';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
@@ -8,7 +11,9 @@ import { audit } from '../../lib/audit';
 import { notify } from '../automation/notifications.service';
 import { advanceBatches, annexureOfCourse } from '../batches/start';
 import { refreshCounts } from '../invoices/invoices.service';
+import { centreFromThere } from '../masters/centres.service';
 import { parseDate } from '../../lib/dates';
+import { displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
 import { ApiCallError, fetchRecords, pathValue, type ApiConfigRow, type Mappable } from './client';
 
@@ -21,6 +26,8 @@ import { ApiCallError, fetchRecords, pathValue, type ApiConfigRow, type Mappable
  *   a difference for review;
  * - on an Approved batch nothing changes by itself: every different value becomes a difference for review (Q-27);
  * - a Cancelled batch is left alone.
+ * A batch that has ended in the system it started in ends here too, with its final end date (takeEnd below). Its centre follows that
+ * system; a centre that is new is added.
  * Programs and courses are added from the API only where the connection says so (auto_start). There a course is recognised by its
  * id, by a confirmed link, or by its code; one that only has the name of a course here waits in the lobby until somebody says
  * whether it is the same. Without auto_start a course that cannot be found leaves the course empty, with a warning in the log.
@@ -39,9 +46,7 @@ interface Incoming {
 interface Info {
   external_code: string | null;
   external_course: { id: string | null; code: string | null; name: string | null } | null;
-  centre_code: string | null;
-  centre_name: string | null;
-  district_name: string | null;
+  centre_id: string | null;
   external_started_at: string | null;
   external_ended_at: string | null;
 }
@@ -68,12 +73,14 @@ interface Local {
   end_date: string | null;
   annexure_type_id: string | null;
   external_id: string | null;
+  external_ended_at: Date | null;
+  centre_id: string | null;
   field_sources: Record<string, string>;
   deleted_at: Date | null;
 }
 
 const LOCAL_COLUMNS = `id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
-  external_id, field_sources, deleted_at`;
+  external_id, external_ended_at, centre_id, field_sources, deleted_at`;
 
 const present = (v: unknown) => v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
 const str = (v: unknown) => String(v).trim();
@@ -179,9 +186,12 @@ async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, wa
   const info: Info = {
     external_code: short(raw('batch_code'), 60),
     external_course: present(cid) || present(ccode) || present(cname) ? { id: short(cid, 120), code: short(ccode, 120), name: short(cname, 300) } : null,
-    centre_code: short(raw('centre_code'), 60),
-    centre_name: short(raw('centre_name'), 200),
-    district_name: short(raw('district_name'), 200),
+    centre_id: await centreFromThere(db, who, {
+      id: short(raw('centre_external_id'), 120),
+      code: short(raw('centre_code'), 60),
+      name: short(raw('centre_name'), 200),
+      district: short(raw('district_name'), 200),
+    }),
     external_started_at: moment('started_at'),
     external_ended_at: moment('ended_at'),
   };
@@ -268,12 +278,12 @@ async function recogniseCourse(db: Db, who: By | null, there: Named & { id: stri
 const saveInfo = (db: Db, c: ApiConfigRow, id: string, i: Info) =>
   db.query(
     `UPDATE batches SET last_synced_at = now(), api_configuration_id = $2, external_code = coalesce($3, external_code),
-       external_course = coalesce($4::jsonb, external_course), centre_code = coalesce($5, centre_code), centre_name = coalesce($6, centre_name),
-       district_name = coalesce($7, district_name), external_started_at = coalesce($8::timestamptz, external_started_at),
-       external_ended_at = coalesce($9::timestamptz, external_ended_at)
+       external_course = coalesce($4::jsonb, external_course), centre_id = coalesce($5::uuid, centre_id),
+       field_sources = CASE WHEN $5::uuid IS NULL THEN field_sources ELSE field_sources || '{"centre_id": "API"}'::jsonb END,
+       external_started_at = coalesce($6::timestamptz, external_started_at), external_ended_at = coalesce($7::timestamptz, external_ended_at)
      WHERE id = $1`,
     [
-      id, c.id, i.external_code, i.external_course ? json(i.external_course) : null, i.centre_code, i.centre_name, i.district_name,
+      id, c.id, i.external_code, i.external_course ? json(i.external_course) : null, i.centre_id,
       i.external_started_at, i.external_ended_at,
     ],
   );
@@ -326,8 +336,9 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
   let linked = false;
   if (!b && typeof inc.values.course_id === 'string' && typeof inc.values.name === 'string') {
     b = await one<Local>(
-      `SELECT ${LOCAL_COLUMNS} FROM batches WHERE course_id = $1 AND lower(name) = lower($2) AND external_id IS NULL AND deleted_at IS NULL FOR UPDATE`,
-      [inc.values.course_id, inc.values.name],
+      `SELECT ${LOCAL_COLUMNS} FROM batches WHERE course_id = $1 AND lower(name) = lower($2) AND external_id IS NULL AND deleted_at IS NULL
+         AND (centre_id IS NULL OR $3::uuid IS NULL OR centre_id = $3) FOR UPDATE`,
+      [inc.values.course_id, inc.values.name, inc.info.centre_id],
       db,
     );
     linked = !!b;
@@ -356,10 +367,15 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
   if (b.status === 'CANCELLED') return { outcome: 'unchanged' as Outcome, conflicts: 0 };
 
   const set: Partial<Record<Field | 'program_id', unknown>> = {};
-  const sources = { ...b.field_sources };
+  const sources: Record<string, string> = { ...b.field_sources, ...(inc.info.centre_id ? { centre_id: 'API' } : {}) };
+  if (b.centre_id && inc.info.centre_id && b.centre_id !== inc.info.centre_id)
+    await audit(db, who, { action: 'batch.centre_from_api', entity: 'batch', recordId: b.id, before: { centre_id: b.centre_id }, after: { centre_id: inc.info.centre_id, sync_log_id: logId } });
   let conflicts = 0;
   /* The students are kept in the system a batch starts in: its number counts, also after approval (OPEN_QUESTIONS Q-50). */
   let students: number | null = null;
+  /* It has just ended where it started: its last end date is final there, so it is taken over here too (Q-54). */
+  const ending = c.auto_start && !!inc.info.external_ended_at && !b.external_ended_at;
+  let end: string | null = null;
   for (const f of FIELDS) {
     if (!(f in inc.values)) continue;
     const api = inc.values[f];
@@ -368,6 +384,14 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
       sources[f] = 'API';
       if (b.status === 'DRAFT') set[f] = api;
       else students = api;
+      continue;
+    }
+    if (f === 'end_date' && ending && typeof api === 'string' && (!b.start_date || api >= b.start_date)) {
+      sources[f] = 'API';
+      if (b.status === 'DRAFT') {
+        set[f] = api;
+        await settle(db, b.id, f);
+      } else end = api;
       continue;
     }
     if (b.status === 'DRAFT' && sources[f] !== 'MANUAL') {
@@ -396,6 +420,8 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
     delete set.batch_quantity;
   }
   if (students !== null) await takeStudents(db, who, c, b, students, sources, logId);
+  const ended = ending && b.status === 'APPROVED';
+  if (ended) await takeEnd(db, who, c, b, end, inc.info.external_ended_at!, sources, logId);
   const keys = Object.keys(set) as (Field | 'program_id')[];
   if (keys.length || linked) {
     const assignments = keys.map((k, i) => `${k} = $${i + 4}`);
@@ -413,7 +439,53 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
     });
     return { outcome: 'updated' as Outcome, conflicts };
   }
-  return { outcome: (students !== null ? 'updated' : 'unchanged') as Outcome, conflicts };
+  return { outcome: (students !== null || ended ? 'updated' : 'unchanged') as Outcome, conflicts };
+}
+
+/* An open difference whose value has been taken over is settled. */
+const settle = (db: Db, batchId: string, field: Field) =>
+  db.query(
+    "UPDATE batch_sync_conflicts SET status = 'ACCEPTED', resolved_at = now(), resolution_note = 'Taken over by the system' WHERE batch_id = $1 AND field = $2 AND status = 'OPEN'",
+    [batchId, field],
+  );
+
+/*
+ * End batch in the system it started in: taken over at once, with the end date given there. Which invoices that releases is up to
+ * the Annexure of the batch: the milestones it puts on the end (domain/milestones/dates.ts, onBatchEnd) have waited for this and
+ * now follow the real end date, with the verifications that Annexure asks for. Issued invoices stay as they are.
+ */
+async function takeEnd(db: Db, who: By | null, c: ApiConfigRow, b: Local, end: string | null, endedAt: string, sources: Record<string, string>, logId: string) {
+  if (end) {
+    await db.query('UPDATE batches SET end_date = $2, field_sources = $3::jsonb, updated_at = now() WHERE id = $1', [b.id, end, json(sources)]);
+    await settle(db, b.id, 'end_date');
+  }
+  await audit(db, who, {
+    action: 'batch.end_from_api', entity: 'batch', recordId: b.id, before: { end_date: b.end_date, external_ended_at: null },
+    after: { end_date: end ?? b.end_date, external_ended_at: endedAt, sync_log_id: logId }, reason: `The batch ended in ${c.name}`,
+  });
+  await refreshBatch(db, b.id);
+  const list = await rows<Pick<MilestoneTerms, 'code' | 'name' | 'percentage' | 'eligibility_type' | 'date_method' | 'date_value'> & { expected_date: string | null; status: string; invoiced: boolean }>(
+    `SELECT m.code, m.name, m.percentage::text, m.eligibility_type, m.date_method, m.date_value::text, m.expected_date, m.status,
+            EXISTS (SELECT 1 FROM invoices i WHERE i.milestone_id = m.id AND i.status = 'ISSUED') AS invoiced
+     FROM batch_milestones m WHERE m.batch_id = $1 ORDER BY m.sequence`,
+    [b.id],
+    db,
+  );
+  let before = false;
+  const released = list.filter((m) => {
+    before = onBatchEnd(m, before) && !m.invoiced;
+    return before && m.status !== 'NOT_ELIGIBLE';
+  });
+  const annexure = (await one<{ name: string }>('SELECT name FROM annexure_types WHERE id = $1', [b.annexure_type_id], db))?.name ?? 'its Annexure';
+  await notify(db, {
+    kind: 'BATCH_ENDED',
+    key: `ended:${b.id}`,
+    title: `${b.name ?? 'A batch'} ended on ${displayDate(end ?? b.end_date)}`,
+    body: released.length
+      ? `By ${annexure}: ${released.map((m) => `${m.code} ${m.name} (${Number(m.percentage)}%)${m.expected_date ? ` from ${displayDate(m.expected_date)}` : ''}`).join('; ')}.`
+      : `${annexure} has no milestone left that depends on the end of the batch.`,
+    batchId: b.id,
+  });
 }
 
 /*
@@ -422,10 +494,7 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
  */
 async function takeStudents(db: Db, who: By | null, c: ApiConfigRow, b: Local, students: number, sources: Record<string, string>, logId: string) {
   await db.query('UPDATE batches SET approved_quantity = $2, field_sources = $3::jsonb, updated_at = now() WHERE id = $1', [b.id, students, json(sources)]);
-  await db.query(
-    "UPDATE batch_sync_conflicts SET status = 'ACCEPTED', resolved_at = now(), resolution_note = 'Taken over by the system' WHERE batch_id = $1 AND field = 'approved_quantity' AND status = 'OPEN'",
-    [b.id],
-  );
+  await settle(db, b.id, 'approved_quantity');
   await audit(db, who, {
     action: 'batch.students_from_api', entity: 'batch', recordId: b.id, before: { approved_quantity: b.approved_quantity },
     after: { approved_quantity: students, sync_log_id: logId }, reason: `The number of students changed in ${c.name}`,

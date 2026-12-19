@@ -51,6 +51,7 @@ async function describe(d: ReportDefinition, q: ReportQuery, period?: { from: st
   if (from || to) out.push([d.date, from && to ? `${displayDate(from)} to ${displayDate(to)}` : from ? `from ${displayDate(from)}` : `up to ${displayDate(to)}`]);
   if (q.program_id) out.push(['Program', await nameOf('SELECT name FROM programs WHERE id = $1', q.program_id)]);
   if (q.course_id) out.push(['Course', await nameOf('SELECT name FROM courses WHERE id = $1', q.course_id)]);
+  if (q.centre_id) out.push(['Centre', await nameOf('SELECT name FROM centres WHERE id = $1', q.centre_id)]);
   if (q.batch_id) out.push(['Batch', await nameOf('SELECT name FROM batches WHERE id = $1', q.batch_id)]);
   if (q.annexure_type_id) out.push(['Annexure', await nameOf('SELECT name FROM annexure_types WHERE id = $1', q.annexure_type_id)]);
   if (q.milestone_code) out.push(['Milestone', q.milestone_code]);
@@ -64,7 +65,8 @@ async function render(key: string, q: ReportQuery): Promise<RenderedReport> {
   check(d, q);
   const { search, ...f } = q;
   const result = await d.run(f);
-  const columns = result.columns ?? d.columns;
+  /* The centre only where a batch of the report has one. */
+  const columns = (result.columns ?? d.columns).filter((c) => c.key !== 'centre_name' || d.byCentre || result.rows.some((r) => r.centre_name));
   const words = search?.toLowerCase();
   const textColumns = columns.filter((c) => c.type === 'text');
   const rows = words ? result.rows.filter((r) => textColumns.some((c) => String(r[c.key] ?? '').toLowerCase().includes(words))) : result.rows;

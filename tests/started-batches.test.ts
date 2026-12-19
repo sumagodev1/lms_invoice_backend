@@ -44,7 +44,7 @@ const batch = (n: number, c: Course | null, over: object = {}) => ({
 const MAPPING = {
   external_id: 'id', batch_code: 'code', name: 'name', program_code: 'program.code', program_name: 'program.name',
   course_external_id: 'course.id', course_code: 'course.code', course_name: 'course.name',
-  centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name',
+  centre_external_id: 'centre.id', centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name',
   batch_quantity: 'size', approved_quantity: 'students', start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
 };
 
@@ -97,6 +97,7 @@ describe('a batch that has started in IPP', () => {
     expect(b).toMatchObject({ external_code: 'IPP-B-0001', centre_name: 'Sample Centre', district_name: 'Sample District', batch_quantity: 30, approved_quantity: 28, start_date: '2027-01-01', end_date: '2027-03-31', course_name: 'Course of IPP 1', program_name: 'Internship Program' });
     expect(b.needs.map((n) => n.code)).toEqual(['ANNEXURE']);
     expect((await t.as('super').get('/lobby/count')).body.data).toEqual({ waiting: 1 });
+    expect((await t.as('super').get('/centres')).body.data).toEqual([expect.objectContaining({ name: 'Sample Centre', code: 'NC-1', district_name: 'Sample District', source: 'API', batches: 1 })]);
     const n = await told(b.id);
     expect(n).toEqual([expect.objectContaining({ kind: 'BATCH_WAITING', title: 'IPP batch 1 has started and waits in the lobby' })]);
     expect(n[0]!.body).toContain('Course of IPP 1, Sample Centre, 01/01/2027 to 31/03/2027');
@@ -167,19 +168,106 @@ describe('a batch that has started in IPP', () => {
     expect((await milestonesOf(t, b.id)).map((m) => m.invoice_quantity)).toEqual([12, 12, 12]);
   });
 
-  it('tells of an end date changed there, and changes nothing by itself', async () => {
+  it('tells of an end date changed there before the end, and changes nothing by itself', async () => {
     const b = await byName('IPP batch 1');
-    started[0] = batch(1, course(1), { status: 'ENDED', end_date: '2027-04-05', ended_at: '2027-04-05T11:00:00.000Z' });
+    started[0] = batch(1, course(1), { end_date: '2027-04-05' });
     expect(await sync()).toMatchObject({ conflicts: 1 });
     expect((await byName('IPP batch 1')).end_date).toBe('2027-03-31');
     expect((await told(b.id)).map((n) => n.title)).toContain('The end date of IPP batch 1 is different in the other system');
     await sync();
     expect((await told(b.id)).filter((n) => n.kind === 'BATCH_CHANGED')).toHaveLength(1);
     const open = (await t.as('super').get(`/batches/${b.id}`)).body.data;
-    expect(open.external_ended_at).toBe('2027-04-05T11:00:00.000Z');
+    expect(open).toMatchObject({ external_ended_at: null, end_from: 'IPP' });
     expect((await t.as('super').post(`/batch-conflicts/${open.conflicts[0].id}/accept`, { note: 'Ended later' })).status).toBe(200);
     expect((await milestonesOf(t, b.id))[1]!.expected_date).toBe('2027-04-05');
     expect((await told(b.id)).filter((n) => n.kind === 'BATCH_CHANGED')).toEqual([]);
+  });
+
+  it('ends by itself with its real end date, and the milestones its Annexure puts on the end wait for that', async () => {
+    const b = await byName('IPP batch 1');
+    const waits = 'The batch has not ended in IPP yet';
+    const [m1, m2, m3] = await milestonesOf(t, b.id);
+    expect(m1!.blockers).not.toContain(waits);
+    expect(m2!.blockers).toContain(waits);
+    expect(m3!.blockers).toContain(waits);
+    /* The planned end date goes by: still nothing to invoice for the completion. */
+    setToday('2027-04-06');
+    try {
+      await runJob(jobOf('milestone-refresh')!);
+      expect((await milestonesOf(t, b.id))[1]).toMatchObject({ status: 'DUE', can_generate: false, blockers: expect.arrayContaining([waits]) });
+      /* A difference is open when it ends: settled by the end. */
+      started[0] = batch(1, course(1), { end_date: '2027-04-07' });
+      expect(await sync()).toMatchObject({ conflicts: 1 });
+      setToday('2027-04-08');
+      started[0] = batch(1, course(1), { status: 'ENDED', end_date: '2027-04-08', ended_at: '2027-04-08T11:00:00.000Z' });
+      expect(await sync()).toMatchObject({ updated: 1, conflicts: 0 });
+      const now = (await t.as('super').get(`/batches/${b.id}`)).body.data;
+      expect(now).toMatchObject({ status: 'APPROVED', end_date: '2027-04-08', external_ended_at: '2027-04-08T11:00:00.000Z', conflicts: [] });
+      const after = await milestonesOf(t, b.id);
+      expect(after.map((m) => m.expected_date)).toEqual(['2027-01-01', '2027-04-08', '2027-07-07']);
+      /* What Annexure 1 asks for besides the end is still needed. */
+      expect(after[1]!.blockers).toHaveLength(2);
+      for (const x of after[1]!.blockers) expect(x).toMatch(/verification has not been submitted/);
+      const note = (await told(b.id)).filter((n) => n.kind === 'BATCH_ENDED');
+      expect(note).toHaveLength(1);
+      expect(note[0]!.title).toBe('IPP batch 1 ended on 08/04/2027');
+      expect(note[0]!.body).toMatch(/^By Annexure 1: M2 .* \(40%\) from 08\/04\/2027; M3 .* \(10%\) from 07\/07\/2027\.$/);
+      const log = (await t.db.query<{ reason: string }>("SELECT reason FROM audit_logs WHERE action = 'batch.end_from_api' AND record_id = $1", [b.id])).rows;
+      expect(log).toEqual([{ reason: 'The batch ended in IPP' }]);
+      expect(await sync()).toMatchObject({ updated: 0, conflicts: 0 });
+    } finally {
+      setToday('2026-12-18');
+    }
+  });
+
+  it('does not lose its placement milestone by time while it has not ended yet', async () => {
+    const b = await byName('IPP batch 2');
+    const [, , m3] = await milestonesOf(t, b.id);
+    const stipulated = (days: number | null) => t.db.query('UPDATE batch_milestones SET not_payable_after_days = $2 WHERE id = $1', [m3!.id, days]);
+    await stipulated(5);
+    setToday('2027-12-31');
+    try {
+      await runJob(jobOf('milestone-refresh')!);
+      expect((await milestonesOf(t, b.id))[2]!.status).toBe('DUE');
+    } finally {
+      setToday('2026-12-18');
+      await stipulated(null);
+      await runJob(jobOf('milestone-refresh')!);
+    }
+  });
+
+  it('keeps its centre as it is there: renamed there, renamed here; nobody changes it here', async () => {
+    const b = await byName('IPP batch 1');
+    const there = { id: 'a7e0c9f4-0c1b-4a53-bb0a-3f1f5f0f9e21', code: 'NC-1', name: 'Sample Centre East' };
+    const [before] = (await t.as('super').get('/centres')).body.data as { id: string }[];
+    started = started.map((x) => ({ ...x, centre: there }));
+    await sync();
+    const [centre, ...more] = (await t.as('super').get('/centres')).body.data as { id: string; name: string }[];
+    expect(more).toEqual([]);
+    expect(centre).toMatchObject({ id: before!.id, name: 'Sample Centre East' });
+    const own = (await t.as('super').post('/centres', { name: 'Typed here' })).body.data as { id: string };
+    const moved = await t.as('super').patch(`/batches/${b.id}`, { centre_id: own.id, reason: 'Other centre' });
+    expect(moved.status).toBe(422);
+    expect(JSON.stringify(moved.body)).toContain('The centre is kept in IPP');
+    expect((await t.as('super').patch(`/batches/${b.id}`, { centre_id: centre!.id, remarks: 'Same centre', reason: 'Remark' })).status).toBe(200);
+    expect((await t.as('super').get(`/batches/${b.id}`)).body.data.centre_from).toBe('IPP');
+    expect((await t.as('super').patch(`/centres/${centre!.id}`, { name: 'My name' })).status).toBe(422);
+    expect((await t.as('super').delete(`/centres/${centre!.id}`)).status).toBe(409);
+    started = started.map((x) => ({ ...x, centre: { ...there, name: 'Sample Centre' } }));
+    await sync();
+  });
+
+  it('takes the centre entered here by hand with the same code, and a new centre is added', async () => {
+    const mine = (await t.as('super').post('/centres', { name: 'Nashik', code: 'NC-2' })).body.data as { id: string };
+    const at = (n: number, id: string, code: string, name: string, district: string) => batch(n, course(1), { centre: { id, code, name }, district: { id: district, name: district } });
+    started.push(at(50, 'centre-2', 'nc-2', 'Nashik Centre', 'Nashik'), at(51, 'centre-3', 'NC-3', 'Nashik Centre', 'Pune'));
+    await sync();
+    const list = (await t.as('super').get('/centres?search=nashik')).body.data as { id: string; code: string; district_name: string; batches: number; source: string }[];
+    expect(list.map((c) => [c.code, c.district_name, c.batches, c.source])).toEqual([['nc-2', 'Nashik', 1, 'API'], ['NC-3', 'Pune', 1, 'API']]);
+    expect(list[0]!.id).toBe(mine.id);
+    const here = async (url: string) => ((await t.as('super').get(url)).body.data as { name: string }[]).map((b) => b.name);
+    expect(await here(`/batches?centre_id=${mine.id}`)).toEqual(['IPP batch 50']);
+    expect(await here(`/invoicing/batches?centre_id=${mine.id}`)).toEqual(['IPP batch 50']);
   });
 
   it('with a course only named like one here waits until somebody says whether it is the same, once for all its batches', async () => {
@@ -320,6 +408,53 @@ describe('any number of Annexures', () => {
       /* Placement waits for its verification, whatever the day. */
       await on('2027-07-01');
       expect(await invoices()).toHaveLength(2);
+    } finally {
+      setToday('2026-12-18');
+    }
+  });
+
+  it('the invoice of the completion is up to the Annexure: 40% at the end of the batch, nothing where it has no such milestone', async () => {
+    const make = async (name: string, completion: boolean) => {
+      const a = (await add({ name })).body.data;
+      await t.as('super').patch(`/annexure-types/${a.id}`, { rules: { ...STANDARD_RULES, milestone_types: { ...STANDARD_RULES.milestone_types, COMMENCEMENT: [], COMPLETION: [] } } });
+      const first = { sequence: 1, code: 'M1', name: 'First day', percentage: completion ? '60' : '100', eligibility_type: 'COMMENCEMENT', eligibility_condition: 'As agreed', date_method: 'START_DATE' };
+      const last = { sequence: 2, code: 'M2', name: 'Completion', percentage: '40', eligibility_type: 'COMPLETION', eligibility_condition: 'As agreed', date_method: 'END_DATE' };
+      const set = await t.as('super').post('/milestone-configs', { annexure_type_id: a.id, name: 'Terms', effective_from: '2026-11-13', items: completion ? [first, last] : [first] });
+      expect((await t.as('super').post(`/milestone-configs/${set.body.data.id}/activate`, {})).status, JSON.stringify(set.body)).toBe(200);
+      await t.as('super').patch(`/annexure-types/${a.id}`, { auto_invoice: true });
+      return a.id as string;
+    };
+    const annexures = [await make('Annexure 5', true), await make('Annexure 6', false)];
+    started.push(batch(21, course(21)), batch(22, course(22)));
+    await sync();
+    const ids: string[] = [];
+    for (const [i, n] of [21, 22].entries()) {
+      const b = (await inLobby(`IPP batch ${n}`))!;
+      ids.push(b.id);
+      const fee = await t.as('super').post('/financial-configs', { course_id: b.course_id, annexure_type_id: annexures[i], fee_per_student: '10000.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
+      await t.as('super').post(`/financial-configs/${fee.body.data.id}/activate`, {});
+    }
+    const invoices = async (id: string) => (await t.db.query<{ milestone_code: string }>('SELECT milestone_code, taxable_amount, invoice_date FROM invoices WHERE batch_id = $1 ORDER BY milestone_code', [id])).rows;
+    const on = async (day: string) => {
+      setToday(day);
+      await runJob(jobOf('milestone-refresh')!);
+      await runJob(jobOf('auto-invoice')!);
+    };
+    try {
+      /* The planned last day has gone by and nobody has ended the batches: only the first invoice. */
+      await on('2027-04-01');
+      for (const id of ids) expect((await invoices(id)).map((i) => i.milestone_code)).toEqual(['M1']);
+      const over = { status: 'ENDED', end_date: '2027-04-02', ended_at: '2027-04-02T12:00:00.000Z' };
+      started = started.map((x) => (['IPP batch 21', 'IPP batch 22'].includes((x as { name: string }).name) ? { ...x, ...over } : x));
+      setToday('2027-04-02');
+      await sync();
+      await on('2027-04-02');
+      /* 28 students × 10,000 × 40%, on the day it ended. */
+      expect((await invoices(ids[0]!))[1]).toMatchObject({ milestone_code: 'M2', taxable_amount: '112000.00', invoice_date: '2027-04-02' });
+      expect(await invoices(ids[1]!)).toHaveLength(1);
+      const ended = async (id: string) => (await told(id)).find((n) => n.kind === 'BATCH_ENDED')!.body;
+      expect(await ended(ids[0]!)).toBe('By Annexure 5: M2 Completion (40%) from 02/04/2027.');
+      expect(await ended(ids[1]!)).toBe('Annexure 6 has no milestone left that depends on the end of the batch.');
     } finally {
       setToday('2026-12-18');
     }

@@ -30,7 +30,7 @@ const neededOf = async (batchId: string) =>
 
 describe('the wording on the invoice', () => {
   const values = {
-    PROGRAM: 'P', COURSE: 'Web – Basics', BATCH: 'B1', ANNEXURE: 'Annexure 1', MILESTONE_NO: '1', MILESTONE_CODE: 'M1', MILESTONE: 'Start',
+    PROGRAM: 'P', COURSE: 'Web – Basics', CENTRE: null, BATCH: 'B1', ANNEXURE: 'Annexure 1', MILESTONE_NO: '1', MILESTONE_CODE: 'M1', MILESTONE: 'Start',
     MILESTONE_DESCRIPTION: null, PERCENTAGE: '50', DURATION: '3 months',
   };
   it('fills the placeholders and leaves out a part without a value', () => {
@@ -38,13 +38,16 @@ describe('the wording on the invoice', () => {
     expect(renderDescription(usual, values)).toBe('P – Web – Basics – Batch B1 – Annexure 1 – Milestone 1 (Start) – Duration 3 months');
     expect(renderDescription(usual, { ...values, DURATION: null })).toBe('P – Web – Basics – Batch B1 – Annexure 1 – Milestone 1 (Start)');
     expect(renderDescription('{MILESTONE_DESCRIPTION} - {COURSE}, {PERCENTAGE}%', values)).toBe('Web – Basics, 50%');
+    expect(renderDescription('{COURSE} - Centre {CENTRE}', values)).toBe('Web – Basics');
+    expect(renderDescription('{COURSE} - Centre {CENTRE}', { ...values, CENTRE: 'Pune' })).toBe('Web – Basics - Centre Pune');
   });
   it('refuses an unknown or broken placeholder, and a text that says the same on every invoice', () => {
     expect(descriptionProblem('{COURSE} – {RATE}')).toMatch(/\{RATE\} is not known/);
     expect(descriptionProblem('{course}')).toMatch(/capital letters/);
     expect(descriptionProblem('{COURSE')).toMatch(/capital letters/);
     expect(descriptionProblem('Training services')).toMatch(/at least one placeholder/);
-    expect(descriptionProblem('Training: {COURSE}')).toBeNull();
+    expect(descriptionProblem('Centre {CENTRE}')).toMatch(/always has a value/);
+    expect(descriptionProblem('Training: {COURSE}, {CENTRE}')).toBeNull();
   });
 });
 

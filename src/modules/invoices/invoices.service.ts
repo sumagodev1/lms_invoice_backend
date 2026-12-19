@@ -21,7 +21,7 @@ import { readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderTaxInvoice } from '../../pdf/tax-invoice';
 import { notify } from '../automation/notifications.service';
-import { studentsFromSql } from '../batches/students';
+import { endFromSql, studentsFromSql } from '../batches/source-system';
 import { invoiceBuyer, invoiceSeller } from '../billing/billing.service';
 import { paymentsOf } from '../payments/payments.query';
 import { logoOf } from '../po/po-templates.service';
@@ -73,7 +73,7 @@ const lockMilestone = async (db: Db, id: string) => {
 
 const batchOf = (db: Db, id: string) =>
   one<BatchRow>(
-    `SELECT id, name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_id,
+    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_id,
             annexure_type_id, ${studentsFromSql('batches')} AS students_from
      FROM batches WHERE id = $1`,
     [id],
@@ -169,7 +169,7 @@ const sacCodeOf = async (db: Db, courseId: string): Promise<string | null> =>
   (await one<{ sac_code: string | null }>('SELECT sac_code FROM courses WHERE id = $1', [courseId], db))?.sac_code ?? (await getSettings(db)).invoice_sac_code;
 
 const INVOICE_COLUMNS = (todayParam: string) => `i.id, i.invoice_number, i.invoice_date, i.due_date, i.status, i.batch_id, b.name AS batch_name,
-    b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, i.annexure_type_id, a.code AS annexure_code,
+    b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.centre_id, ce.name AS centre_name, i.annexure_type_id, a.code AS annexure_code,
     a.name AS annexure_name, i.workflow, i.milestone_id, i.milestone_code, i.milestone_name, i.percentage::text, i.quantity,
     i.unit_price::text, i.supply_type, i.taxable_amount::text, i.cgst_amount::text, i.sgst_amount::text, i.igst_amount::text,
     i.gst_amount::text, i.total_amount::text,
@@ -189,6 +189,7 @@ const INVOICE_FROM = `FROM invoices i
   JOIN courses c ON c.id = b.course_id
   JOIN annexure_types a ON a.id = i.annexure_type_id
   JOIN clients cl ON cl.id = i.client_id
+  LEFT JOIN centres ce ON ce.id = b.centre_id
   LEFT JOIN users uc ON uc.id = i.created_by
   LEFT JOIN users ux ON ux.id = i.cancelled_by`;
 
@@ -223,6 +224,7 @@ export interface InvoiceQuery {
   search?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   batch_id?: string;
   annexure_type_id?: string;
   milestone_code?: string;
@@ -242,6 +244,7 @@ export interface GridQuery {
   search?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   annexure_type_id?: string;
   milestone_status?: string;
 }
@@ -258,13 +261,14 @@ export const invoicesService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add("(lower(b.name) LIKE ? OR lower(c.name) LIKE ? OR lower(p.name) LIKE ? OR lower(coalesce(b.centre_name, '')) LIKE ?)", `%${q.search.toLowerCase()}%`);
+    if (q.search) add("(lower(b.name) LIKE ? OR lower(c.name) LIKE ? OR lower(p.name) LIKE ? OR lower(coalesce(ce.name, '')) LIKE ?)", `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
+    if (q.centre_id) add('b.centre_id = ?', q.centre_id);
     if (q.annexure_type_id) add('b.annexure_type_id = ?', q.annexure_type_id);
     if (q.milestone_status) add('EXISTS (SELECT 1 FROM batch_milestones x WHERE x.batch_id = b.id AND x.status = ?)', q.milestone_status);
     const from = `FROM batches b JOIN programs p ON p.id = b.program_id JOIN courses c ON c.id = b.course_id JOIN annexure_types a ON a.id = b.annexure_type_id
-      WHERE ${where.join(' AND ')}`;
+      LEFT JOIN centres ce ON ce.id = b.centre_id WHERE ${where.join(' AND ')}`;
     const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
     /* What the filter adds up to, over every page. */
     const totals = (await one<{ ready: number; invoiced: string; received: string; receivable: string; overdue: string }>(
@@ -281,7 +285,7 @@ export const invoicesService = {
     const data = await rows<{ batch_quantity: number; approved_quantity: number | null; milestones: GridMilestone[] }>(
       `SELECT b.id, b.name, b.status, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.annexure_type_id,
               a.code AS annexure_code, a.name AS annexure_name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
-              b.centre_name,
+              b.centre_id, ce.name AS centre_name, b.external_ended_at, ${endFromSql('b')} AS end_from,
               coalesce((SELECT json_agg(json_build_object(
                   'id', m.id, 'sequence', m.sequence, 'code', m.code, 'name', m.name, 'percentage', m.percentage::text, 'status', m.status,
                   'can_generate', m.can_generate, 'blockers', m.blockers, 'expected_date', m.expected_date,
@@ -571,6 +575,7 @@ export const invoicesService = {
     if (q.search) add('(lower(x.invoice_number) LIKE ? OR lower(x.batch_name) LIKE ? OR lower(coalesce(x.po_reference, \'\')) LIKE ?)', `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('x.program_id = ?', q.program_id);
     if (q.course_id) add('x.course_id = ?', q.course_id);
+    if (q.centre_id) add('x.centre_id = ?', q.centre_id);
     if (q.batch_id) add('x.batch_id = ?', q.batch_id);
     if (q.annexure_type_id) add('x.annexure_type_id = ?', q.annexure_type_id);
     if (q.milestone_code) add('x.milestone_code = ?', q.milestone_code);

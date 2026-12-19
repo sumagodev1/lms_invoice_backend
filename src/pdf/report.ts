@@ -5,6 +5,7 @@ import { footers, INK, left, openDoc, paragraph, table, width } from './kit';
 /* A report as a PDF (PRD §15): A4 landscape, the title and filters, the table with its heading on every page, and the total row. */
 const WEIGHT: Record<ReportColumn['type'], number> = { text: 12, code: 10, date: 8.5, datetime: 9, month: 9, int: 6.5, percent: 6.5, money: 11 };
 const NUMERIC = new Set<ReportColumn['type']>(['int', 'percent', 'money']);
+const WHOLE = new Set<ReportColumn['type']>(['date', 'datetime', 'month', 'int', 'percent']);
 
 function show(column: ReportColumn, value: ReportRow[string] | undefined): string {
   if (value === null || value === undefined || value === '') return '-';
@@ -42,7 +43,7 @@ export function renderReportPdf(r: RenderedReport): Promise<Buffer> {
   }
   table(
     doc,
-    r.columns.map((c) => ({ label: c.label, weight: c.weight ?? WEIGHT[c.type], align: NUMERIC.has(c.type) ? ('right' as const) : ('left' as const) })),
+    r.columns.map((c) => ({ label: c.label, weight: c.weight ?? WEIGHT[c.type], align: NUMERIC.has(c.type) ? ('right' as const) : ('left' as const), whole: WHOLE.has(c.type) })),
     body,
     { bold, size },
   );

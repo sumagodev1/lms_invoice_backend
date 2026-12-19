@@ -1,6 +1,6 @@
 import Decimal from 'decimal.js';
 import { addDays, daysBetween } from '../../lib/dates';
-import type { DateMethod } from './types';
+import type { DateMethod, EligibilityType } from './types';
 
 /*
  * The expected date of a milestone (PRD §6.3 "Percentage of Course Duration; Number of Days; Specific Due Date"; convention of
@@ -44,3 +44,15 @@ export function expectedDate(
     }
   }
 }
+
+/*
+ * Whether a milestone belongs to the end of the batch, as its Annexure configures it: it is for the completion, or its date counts
+ * from the end date (also through the milestone before it).
+ */
+export const onBatchEnd = (m: { eligibility_type: EligibilityType; date_method: DateMethod; date_value: string | null }, previous = false): boolean =>
+  m.eligibility_type === 'COMPLETION' ||
+  m.eligibility_type === 'COMPLETION_CERTIFICATION' ||
+  m.date_method === 'END_DATE' ||
+  m.date_method === 'DAYS_FROM_END' ||
+  (m.date_method === 'PERCENT_OF_DURATION' && new Decimal(m.date_value ?? 0).gte(100)) ||
+  (m.date_method === 'DAYS_AFTER_PREVIOUS' && previous);

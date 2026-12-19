@@ -21,6 +21,7 @@ invoicesApi.get(
         search: z.string().trim().max(100).optional(),
         program_id: uuid.optional(),
         course_id: uuid.optional(),
+        centre_id: uuid.optional(),
         annexure_type_id: uuid.optional(),
         milestone_status: z.enum(MILESTONE_STATUSES).optional(),
       })
@@ -108,6 +109,7 @@ invoicesApi.get(
         search: z.string().trim().max(100).optional(),
         program_id: uuid.optional(),
         course_id: uuid.optional(),
+        centre_id: uuid.optional(),
         batch_id: uuid.optional(),
         annexure_type_id: uuid.optional(),
         milestone_code: z.string().trim().toUpperCase().max(10).optional(),

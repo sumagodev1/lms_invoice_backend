@@ -9,7 +9,7 @@ import { AppError } from '../../http/errors';
  */
 export async function poInputs(db: Db, batchId: string, lock = false) {
   const b = await one<PoBatch & { status: string; annexure_type_id: string; program_id: string }>(
-    `SELECT id, name, external_id, client_po_number, batch_quantity, approved_quantity, start_date, end_date, status, annexure_type_id,
+    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, external_id, client_po_number, batch_quantity, approved_quantity, start_date, end_date, status, annexure_type_id,
             program_id
      FROM batches WHERE id = $1 AND deleted_at IS NULL${lock ? ' FOR UPDATE' : ''}`,
     [batchId],

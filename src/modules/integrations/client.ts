@@ -39,6 +39,7 @@ export const MAPPABLE = [
   'end_date',
   'annexure_code',
   'batch_code',
+  'centre_external_id',
   'centre_code',
   'centre_name',
   'district_name',

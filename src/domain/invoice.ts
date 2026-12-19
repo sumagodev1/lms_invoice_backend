@@ -46,6 +46,8 @@ export interface Buyer {
 export interface InvoiceBatch {
   id: string;
   name: string;
+  /* Missing on invoices issued before centres were kept. */
+  centre_name?: string | null;
   batch_quantity: number;
   approved_quantity: number | null;
   start_date: string;
@@ -111,6 +113,7 @@ export function buildInvoiceContent(i: {
     program: t.program.name,
     course: t.course.name,
     batch: i.batch.name,
+    centre: i.batch.centre_name ?? null,
     annexure: t.annexure.name,
     milestone: i.milestone,
     duration: durationText(t.course.duration_value, t.course.duration_unit),

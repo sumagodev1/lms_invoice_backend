@@ -194,7 +194,7 @@ function sampleInputs(): { terms: Terms; batch: Parameters<typeof buildPoContent
   };
   return {
     terms,
-    batch: { id: 'sample', name: 'SAMPLE-001', external_id: null, client_po_number: null, batch_quantity: 30, approved_quantity: null,
+    batch: { id: 'sample', name: 'SAMPLE-001', centre_name: 'Sample Centre', external_id: null, client_po_number: null, batch_quantity: 30, approved_quantity: null,
       start_date: '2027-01-01', end_date: '2027-03-31' },
     milestones: [
       { sequence: 1, code: 'M1', name: 'Training Commencement', percentage: '50.00', expected_date: '2027-01-01' },

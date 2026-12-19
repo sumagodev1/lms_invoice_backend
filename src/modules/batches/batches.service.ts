@@ -4,7 +4,7 @@ import { neededKinds } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
 import { refreshCounts } from '../invoices/invoices.service';
 import { annexureOfCourse } from './start';
-import { studentsFromSql } from './students';
+import { centreFromSql, endFromSql, studentsFromSql } from './source-system';
 import { initializeFinancialWorkflow, PROBLEM_TEXT, refreshBatch, resolveTerms, reviseTerms, type Terms } from '../../domain/milestones/engine';
 import type { MilestoneTerms } from '../../domain/milestones/types';
 import type { By } from '../../http/api';
@@ -19,11 +19,12 @@ import { audit, changes } from '../../lib/audit';
  * `field_sources` records, per field, whether the value came from the API or was entered by hand (§4.6).
  *
  * After approval the financial terms are fixed: program, course, Annexure and the original batch quantity cannot change
- * (BR-04, §9.5.2); the approved quantity, dates, name, client PO number and remarks can, with a reason.
+ * (BR-04, §9.5.2); the approved quantity, dates, name, centre, client PO number and remarks can, with a reason.
  */
 export interface BatchInput {
   program_id: string;
   course_id: string;
+  centre_id?: string | null;
   name: string;
   batch_quantity: number;
   approved_quantity?: number | null;
@@ -37,7 +38,7 @@ export interface BatchInput {
 }
 
 type Field = keyof BatchInput;
-const AFTER_APPROVAL: Field[] = ['name', 'approved_quantity', 'start_date', 'end_date', 'client_po_number', 'client_po_line_item', 'client_id', 'remarks'];
+const AFTER_APPROVAL: Field[] = ['name', 'centre_id', 'approved_quantity', 'start_date', 'end_date', 'client_po_number', 'client_po_line_item', 'client_id', 'remarks'];
 
 interface BatchRow {
   id: string;
@@ -72,11 +73,15 @@ interface BatchRow {
   /* As the other system has them. */
   external_code: string | null;
   external_course: { id: string | null; code: string | null; name: string | null } | null;
+  external_started_at: Date | null;
+  external_ended_at: Date | null;
+  /* The system that says when the batch has ended. */
+  end_from: string | null;
+  centre_id: string | null;
   centre_code: string | null;
   centre_name: string | null;
   district_name: string | null;
-  external_started_at: Date | null;
-  external_ended_at: Date | null;
+  centre_from: string | null;
   open_conflicts: number;
   snapshot_revision: number | null;
   milestones: { code: string; name: string; percentage: string; status: string; can_generate: boolean; invoice_quantity: number; expected_date: string | null }[];
@@ -87,8 +92,9 @@ interface BatchRow {
 const SELECT = `SELECT b.id, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, c.code AS course_code, b.name,
     b.batch_quantity, b.approved_quantity, b.start_date, b.end_date, b.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name,
     b.client_po_number, b.client_po_line_item, b.client_id, cl.name AS client_name, b.status, b.approved_at, ua.name AS approved_by_name, b.cancelled_at, b.cancel_reason, b.source, b.external_id,
-    b.field_sources, b.last_synced_at, b.remarks, b.external_code, b.external_course, b.centre_code, b.centre_name, b.district_name,
-    b.external_started_at, b.external_ended_at, ${studentsFromSql('b')} AS students_from,
+    b.field_sources, b.last_synced_at, b.remarks, b.external_code, b.external_course, b.external_started_at, b.external_ended_at,
+    b.centre_id, ce.code AS centre_code, ce.name AS centre_name, ce.district_name,
+    ${studentsFromSql('b')} AS students_from, ${endFromSql('b')} AS end_from, ${centreFromSql('b')} AS centre_from,
     (SELECT count(*) FROM batch_sync_conflicts x WHERE x.batch_id = b.id AND x.status = 'OPEN')::int AS open_conflicts,
     (SELECT max(s.revision) FROM batch_financial_snapshots s WHERE s.batch_id = b.id) AS snapshot_revision,
     coalesce((SELECT json_agg(json_build_object('code', m.code, 'name', m.name, 'percentage', m.percentage::text, 'status', m.status,
@@ -101,6 +107,7 @@ const SELECT = `SELECT b.id, b.program_id, p.name AS program_name, b.course_id, 
   LEFT JOIN annexure_types t ON t.id = b.annexure_type_id
   LEFT JOIN users ua ON ua.id = b.approved_by
   LEFT JOIN clients cl ON cl.id = b.client_id
+  LEFT JOIN centres ce ON ce.id = b.centre_id
   WHERE b.deleted_at IS NULL`;
 
 const unique = <T>(work: () => Promise<T>) =>
@@ -174,6 +181,11 @@ async function checkRefs(db: Db, v: Partial<BatchInput>, errors: { field: string
     else if (!c.is_active) errors.push({ field: 'body.course_id', message: 'This course is switched off' });
     else if (v.program_id && c.program_id !== v.program_id) errors.push({ field: 'body.course_id', message: 'The course is not of the chosen program' });
   }
+  if (v.centre_id) {
+    const ce = await one<{ is_active: boolean }>('SELECT is_active FROM centres WHERE id = $1 AND deleted_at IS NULL', [v.centre_id], db);
+    if (!ce) errors.push({ field: 'body.centre_id', message: 'Choose an existing centre' });
+    else if (!ce.is_active) errors.push({ field: 'body.centre_id', message: 'This centre is switched off' });
+  }
   if (v.client_id) {
     const cl = await one<{ is_active: boolean }>('SELECT is_active FROM clients WHERE id = $1', [v.client_id], db);
     if (!cl) errors.push({ field: 'body.client_id', message: 'Choose an existing client' });
@@ -219,6 +231,7 @@ export interface BatchQuery {
   search?: string;
   program_id?: string;
   course_id?: string;
+  centre_id?: string;
   annexure_type_id?: string;
   status?: string;
   source?: string;
@@ -233,16 +246,17 @@ export const batchesService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add(`(lower(b.name) LIKE ? OR lower(coalesce(b.external_id, '')) LIKE ? OR lower(c.name) LIKE ?)`, `%${q.search.toLowerCase()}%`);
+    if (q.search) add(`(lower(b.name) LIKE ? OR lower(coalesce(b.external_id, '')) LIKE ? OR lower(c.name) LIKE ? OR lower(coalesce(ce.name, '')) LIKE ?)`, `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
+    if (q.centre_id) add('b.centre_id = ?', q.centre_id);
     if (q.annexure_type_id) add('b.annexure_type_id = ?', q.annexure_type_id);
     if (q.status) add('b.status = ?', q.status);
     if (q.source) add('b.source = ?', q.source);
     if (q.conflicts) where.push(`EXISTS (SELECT 1 FROM batch_sync_conflicts x WHERE x.batch_id = b.id AND x.status = 'OPEN')`);
     const filter = where.length ? ` AND ${where.join(' AND ')}` : '';
     const total = (await one<{ n: number }>(
-      `SELECT count(*)::int AS n FROM batches b LEFT JOIN courses c ON c.id = b.course_id WHERE b.deleted_at IS NULL${filter}`,
+      `SELECT count(*)::int AS n FROM batches b LEFT JOIN courses c ON c.id = b.course_id LEFT JOIN centres ce ON ce.id = b.centre_id WHERE b.deleted_at IS NULL${filter}`,
       params,
     ))!.n;
     params.push(q.limit, (q.page - 1) * q.limit);
@@ -266,18 +280,18 @@ export const batchesService = {
         await checkRefs(tx, body, errors);
         if (errors.length) throw AppError.validation(errors);
         const sources = Object.fromEntries(
-          (['program_id', 'course_id', 'name', 'batch_quantity', 'approved_quantity', 'start_date', 'end_date', 'annexure_type_id'] as const)
+          (['program_id', 'course_id', 'centre_id', 'name', 'batch_quantity', 'approved_quantity', 'start_date', 'end_date', 'annexure_type_id'] as const)
             .filter((k) => body[k] != null)
             .map((k) => [k, 'MANUAL']),
         );
         const r = (await one<{ id: string }>(
           `INSERT INTO batches (program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
-             client_po_number, client_po_line_item, client_id, remarks, source, field_sources, created_by, updated_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'MANUAL', $13::jsonb, $14, $14) RETURNING id`,
+             client_po_number, client_po_line_item, client_id, remarks, source, field_sources, created_by, updated_by, centre_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'MANUAL', $13::jsonb, $14, $14, $15) RETURNING id`,
           [
             body.program_id, body.course_id, body.name, body.batch_quantity, body.approved_quantity ?? null, body.start_date, body.end_date,
             body.annexure_type_id, body.client_po_number ?? null, body.client_po_line_item ?? null, body.client_id ?? null, body.remarks ?? null,
-            json(sources), who.id,
+            json(sources), who.id, body.centre_id ?? null,
           ],
           tx,
         ))!;
@@ -304,6 +318,7 @@ export const batchesService = {
         const next = {
           program_id: body.program_id ?? before.program_id,
           course_id: body.course_id ?? before.course_id,
+          centre_id: body.centre_id === undefined ? before.centre_id : body.centre_id,
           name: body.name ?? before.name,
           batch_quantity: body.batch_quantity ?? before.batch_quantity,
           approved_quantity: body.approved_quantity === undefined ? before.approved_quantity : body.approved_quantity,
@@ -318,19 +333,21 @@ export const batchesService = {
         const errors: { field: string; message: string }[] = [];
         if (before.students_from && next.approved_quantity !== before.approved_quantity)
           errors.push({ field: 'body.approved_quantity', message: `The number of students is kept in ${before.students_from}: change it there. The count of one invoice can be changed in Course Invoicing` });
+        if (before.centre_from && next.centre_id !== before.centre_id)
+          errors.push({ field: 'body.centre_id', message: `The centre is kept in ${before.centre_from}: change it there` });
         checkValues(next as Partial<BatchInput>, errors);
-        await checkRefs(tx, { program_id: next.program_id ?? undefined, course_id: body.course_id || body.program_id ? (next.course_id ?? undefined) : undefined, annexure_type_id: body.annexure_type_id, client_id: body.client_id ?? undefined }, errors);
+        await checkRefs(tx, { program_id: next.program_id ?? undefined, course_id: body.course_id || body.program_id ? (next.course_id ?? undefined) : undefined, annexure_type_id: body.annexure_type_id, client_id: body.client_id ?? undefined, centre_id: next.centre_id !== before.centre_id ? next.centre_id : undefined }, errors);
         if (errors.length) throw AppError.validation(errors);
         const sources = { ...before.field_sources };
-        for (const f of fields) if (!['client_po_number', 'client_po_line_item', 'client_id', 'remarks'].includes(f)) sources[f] = 'MANUAL';
+        for (const f of fields) if (!['client_po_number', 'client_po_line_item', 'client_id', 'remarks'].includes(f) && !(f === 'centre_id' && before.centre_from)) sources[f] = 'MANUAL';
         await tx.query(
           `UPDATE batches SET program_id = $2, course_id = $3, name = $4, batch_quantity = $5, approved_quantity = $6, start_date = $7,
              end_date = $8, annexure_type_id = $9, client_po_number = $10, remarks = $11, field_sources = $12::jsonb,
-             client_po_line_item = $14, client_id = $15, updated_at = now(), updated_by = $13
+             client_po_line_item = $14, client_id = $15, centre_id = $16, updated_at = now(), updated_by = $13
            WHERE id = $1`,
           [
             id, next.program_id, next.course_id, next.name, next.batch_quantity, next.approved_quantity, next.start_date, next.end_date,
-            next.annexure_type_id, next.client_po_number, next.remarks, json(sources), who.id, next.client_po_line_item, next.client_id,
+            next.annexure_type_id, next.client_po_number, next.remarks, json(sources), who.id, next.client_po_line_item, next.client_id, next.centre_id,
           ],
         );
         const after = await getBatchRow(id, tx);

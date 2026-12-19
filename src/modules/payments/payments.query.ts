@@ -8,6 +8,7 @@ import { AppError } from '../../http/errors';
  */
 export const PAYMENT_COLUMNS = `p.id, p.transaction_number, p.invoice_id, i.invoice_number, i.invoice_date, i.total_amount::text AS invoice_amount,
     i.status AS invoice_status, i.batch_id, b.name AS batch_name, b.program_id, pr.name AS program_name, b.course_id, c.name AS course_name,
+    b.centre_id, ce.name AS centre_name,
     i.annexure_type_id, a.code AS annexure_code, a.name AS annexure_name, i.milestone_id, i.milestone_code, i.milestone_name,
     p.entry_type, p.reverses_payment_id, rv.transaction_number AS reverses_transaction_number,
     p.replaces_payment_id, rp.transaction_number AS replaces_transaction_number,
@@ -29,6 +30,7 @@ export const PAYMENT_FROM = `FROM invoice_payments p
   JOIN courses c ON c.id = b.course_id
   JOIN annexure_types a ON a.id = i.annexure_type_id
   JOIN users ua ON ua.id = p.created_by
+  LEFT JOIN centres ce ON ce.id = b.centre_id
   LEFT JOIN invoice_payments rv ON rv.id = p.reverses_payment_id
   LEFT JOIN invoice_payments rp ON rp.id = p.replaces_payment_id
   LEFT JOIN invoice_payments r ON r.reverses_payment_id = p.id

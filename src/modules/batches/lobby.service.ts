@@ -27,7 +27,7 @@ interface LobbyRow extends WaitingBatch {
 }
 
 const FROM = `FROM batches b LEFT JOIN programs p ON p.id = b.program_id LEFT JOIN courses c ON c.id = b.course_id
-  LEFT JOIN annexure_types t ON t.id = b.annexure_type_id
+  LEFT JOIN annexure_types t ON t.id = b.annexure_type_id LEFT JOIN centres ce ON ce.id = b.centre_id
   WHERE b.deleted_at IS NULL AND ((b.status = 'DRAFT' AND b.source = 'API')
     OR (b.status = 'APPROVED' AND NOT EXISTS (SELECT 1 FROM batch_financial_snapshots s WHERE s.batch_id = b.id)))`;
 
@@ -42,7 +42,7 @@ const suggest = (b: WaitingBatch) =>
 export const lobbyService = {
   async list() {
     const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions'>>(
-      `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, b.centre_code, b.centre_name, b.district_name, b.external_started_at, b.external_ended_at,
+      `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
               p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at
        ${FROM} ORDER BY b.start_date NULLS LAST, b.created_at, b.id LIMIT 500`,
     );
