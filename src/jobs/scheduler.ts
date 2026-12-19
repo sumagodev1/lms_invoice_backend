@@ -5,7 +5,8 @@ import { JOBS, runJob } from './jobs';
 
 /*
  * A small in-process scheduler: every JOBS_TICK_SECONDS it runs each job whose interval has passed since its last run (read
- * from job_runs, so a restart does not run everything again). Several processes may run it: the job locks keep one run at a time.
+ * from job_runs, so a restart does not run everything again). Ten seconds of grace: a run starts a little after its tick, and the
+ * next tick would otherwise often come just too early. Several processes may run it: the job locks keep one run at a time.
  */
 export function startScheduler(): () => void {
   let busy = false;
@@ -15,7 +16,7 @@ export function startScheduler(): () => void {
     try {
       for (const job of JOBS) {
         const last = await one<{ due: boolean }>(
-          `SELECT (max(started_at) IS NULL OR max(started_at) <= now() - make_interval(mins => $2)) AS due FROM job_runs WHERE job = $1`,
+          `SELECT (max(started_at) IS NULL OR max(started_at) <= now() - make_interval(mins => $2) + interval '10 seconds') AS due FROM job_runs WHERE job = $1`,
           [job.key, job.everyMinutes],
         );
         if (last?.due) await runJob(job);

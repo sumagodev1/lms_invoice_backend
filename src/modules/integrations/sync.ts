@@ -654,7 +654,7 @@ export async function syncDueConfigurations(): Promise<{ synced: number; failed:
   const due = await rows<{ id: string }>(
     `SELECT id FROM api_configurations
      WHERE deleted_at IS NULL AND is_enabled AND sync_frequency_minutes IS NOT NULL
-       AND (last_checked_at IS NULL OR last_checked_at <= now() - make_interval(mins => sync_frequency_minutes))
+       AND (last_checked_at IS NULL OR last_checked_at <= now() - make_interval(mins => sync_frequency_minutes) + interval '20 seconds')
      ORDER BY last_checked_at NULLS FIRST`,
   );
   const out = { synced: 0, failed: 0, busy: 0 };
