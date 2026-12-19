@@ -3,6 +3,8 @@ import type { Api } from './http/api';
 import { jobsApi } from './jobs/jobs.routes';
 import { accessApi } from './modules/access/access.routes';
 import { authApi } from './modules/access/auth.routes';
+import { notificationsApi } from './modules/automation/notifications.routes';
+import { lobbyApi } from './modules/batches/lobby.routes';
 import { batchesApi } from './modules/batches/batches.routes';
 import { billingApi } from './modules/billing/billing.routes';
 import { annexuresApi } from './modules/config/annexures.routes';
@@ -36,6 +38,8 @@ export const apis = (): Api[] => [
   billingApi,
   integrationsApi,
   settingsApi,
+  notificationsApi,
+  lobbyApi,
   jobsApi,
 ];
 

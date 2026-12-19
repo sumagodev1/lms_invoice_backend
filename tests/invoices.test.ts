@@ -5,6 +5,7 @@ import { one } from '../src/db/database';
 import { annexure1 } from '../src/domain/invoicing/annexure1';
 import { annexure2 } from '../src/domain/invoicing/annexure2';
 import { taxBreakup, type RateTerms } from '../src/domain/invoicing/calculation';
+import type { AnnexureWorkflow } from '../src/domain/invoicing/workflow';
 import type { MilestoneTerms } from '../src/domain/milestones/types';
 import { renderNumber } from '../src/domain/numbering';
 import { setToday } from '../src/lib/dates';
@@ -64,23 +65,23 @@ describe('Annexure-specific calculation (PRD §7.5, §9.2)', () => {
   const fin: RateTerms = { fee_per_student: '20000.00', fee_includes_gst: false, pricing_method: 'PER_CANDIDATE', billing_units: null, tax_treatment: 'TAXABLE', gst_rate: '18.00' };
   const item = (sequence: number, eligibility_type: MilestoneTerms['eligibility_type'], percentage: string) =>
     ({ sequence, code: `M${sequence}`, name: `M${sequence}`, eligibility_type, percentage, required_verifications: [] }) as unknown as MilestoneTerms;
-  const line = (w: typeof annexure1, m: MilestoneTerms, quantity = 30) => w.invoiceLine({ financial: fin, milestone: m, quantity, description: '' }).gross.toFixed(2);
+  const line = (w: AnnexureWorkflow, m: MilestoneTerms, quantity = 30) => w.invoiceLine({ financial: fin, milestone: m, quantity, description: '' }).gross.toFixed(2);
 
   it('reproduces the illustrative tables of both Annexures', () => {
-    expect([line(annexure1, item(1, 'COMMENCEMENT', '50')), line(annexure1, item(2, 'COMPLETION_CERTIFICATION', '40')), line(annexure1, item(3, 'PLACEMENT', '10'))])
+    expect([line(annexure1(), item(1, 'COMMENCEMENT', '50')), line(annexure1(), item(2, 'COMPLETION_CERTIFICATION', '40')), line(annexure1(), item(3, 'PLACEMENT', '10'))])
       .toEqual(['300000.00', '240000.00', '60000.00']);
     expect([
-      line(annexure2, item(1, 'MID_COURSE', '40')),
-      line(annexure2, item(2, 'COMPLETION', '30')),
-      line(annexure2, item(3, 'ASSESSMENT', '20')),
-      line(annexure2, item(4, 'PLACEMENT', '10')),
+      line(annexure2(), item(1, 'MID_COURSE', '40')),
+      line(annexure2(), item(2, 'COMPLETION', '30')),
+      line(annexure2(), item(3, 'ASSESSMENT', '20')),
+      line(annexure2(), item(4, 'PLACEMENT', '10')),
     ]).toEqual(['240000.00', '180000.00', '120000.00', '60000.00']);
-    expect(line(annexure2, item(2, 'COMPLETION', '30'), 28)).toBe('168000.00');
+    expect(line(annexure2(), item(2, 'COMPLETION', '30'), 28)).toBe('168000.00');
   });
 
   it("an Annexure's service never invoices the other Annexure's milestones", () => {
-    expect(() => line(annexure2, item(1, 'COMMENCEMENT', '50'))).toThrow(/does not invoice/);
-    expect(() => line(annexure1, item(1, 'MID_COURSE', '40'))).toThrow(/does not invoice/);
+    expect(() => line(annexure2(), item(1, 'COMMENCEMENT', '50'))).toThrow(/does not invoice/);
+    expect(() => line(annexure1(), item(1, 'MID_COURSE', '40'))).toThrow(/does not invoice/);
   });
 
   it('splits GST into CGST + SGST within a state and IGST across states', () => {
@@ -137,6 +138,13 @@ describe('Annexure 1 invoicing', () => {
       'M3 10% NOT_DUE',
     ]);
     expect(g.body.meta.max_milestones).toBeGreaterThanOrEqual(3);
+    /* What each would be invoiced at now, as its details say. */
+    expect(row).toMatchObject({ quantity_limit: 30, centre_name: null });
+    for (const m of row.milestones) {
+      const d = (await t.as('user').get(`/batch-milestones/${m.id}/details`)).body.data;
+      expect(m.amounts, m.code).toEqual({ taxable: d.amounts.taxable, gst: d.amounts.gst, total: d.amounts.total });
+    }
+    expect(row.milestones[0]).toMatchObject({ amounts: { taxable: '150000.00', gst: '27000.00', total: '177000.00' }, quantity_change: null });
     expect((await t.as('management').get('/invoicing/batches')).status).toBe(200);
   });
 
@@ -172,6 +180,20 @@ describe('Annexure 1 invoicing', () => {
     expect(allowed.status).toBe(200);
     expect(allowed.body.data.quantity_history[0]).toMatchObject({ new_quantity: 31, exceeds_limit: true });
     await t.as('super').patch(`/batch-milestones/${m1}/invoice-quantity`, { quantity: 28, reason: 'Late joiner did not join' });
+    /* The grid follows: the amount on the new count, who changed it last and how often; the other milestones keep theirs. */
+    const row = (await t.as('user').get('/invoicing/batches?limit=200')).body.data.find((b: { id: string }) => b.id === batchId);
+    expect(row.milestones[0]).toMatchObject({
+      invoice_quantity: 28, amounts: { taxable: '140000.00', gst: '25200.00', total: '165200.00' },
+      quantity_change: { changes: 3, previous_quantity: 31, new_quantity: 28, changed_by_name: 'Test super' },
+    });
+    expect(row.milestones[1]).toMatchObject({ invoice_quantity: 30, quantity_change: null });
+    const one = await t.as('user').get(`/invoicing/batches?limit=200&search=${encodeURIComponent(row.name)}`);
+    expect(one.body.meta.totals).toEqual({ ready: 1, invoiced: '0.00', received: '0.00', receivable: '0.00', overdue: '0.00' });
+    /* Someone who still sees the old amount does not issue the new one unseen. */
+    const old = await t.as('user').post(`/batch-milestones/${m1}/invoices`, { expected_total: '177000.00' });
+    expect(old.status).toBe(409);
+    expect(old.body.message).toContain('₹1,65,200.00 for 28 students');
+    expect((await t.as('user').post(`/batch-milestones/${m1}/invoices`, { expected_total: 'much' })).status).toBe(422);
     const others = await milestonesOf(t, batchId);
     expect(others.map((m) => m.invoice_quantity)).toEqual([28, 30, 30]);
   });
@@ -202,7 +224,7 @@ describe('Annexure 1 invoicing', () => {
     });
     const c = r.body.data.content;
     expect(c.line.description).toMatch(/– Annexure 1 – Milestone 1 \(Training Commencement\) – Duration 3 months$/);
-    expect(c.amount_in_words).toBe('Rupees One Lakh Sixty Five Thousand Two Hundred Only');
+    expect(c.amount_in_words).toBe('One Lakh Sixty Five Thousand Two Hundred Rupees Only');
     expect(c.seller).toMatchObject({ name: 'Test Vendor Pvt Ltd', gstin: '27AAAAA0000A1Z5', bank_ifsc: 'TEST0000001' });
     expect(c.buyer).toMatchObject({ name: 'Test Client (same state)', vendor_code: 'V-0001' });
 

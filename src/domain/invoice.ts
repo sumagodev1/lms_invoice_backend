@@ -1,4 +1,4 @@
-import { amountInWords } from '../lib/format';
+import { invoiceAmountInWords } from '../lib/format';
 import { taxBreakup, type TaxBreakup } from './invoicing/calculation';
 import { workflowOf } from './invoicing';
 import { durationText, type InvoiceLine } from './invoicing/workflow';
@@ -92,6 +92,8 @@ export function buildInvoiceContent(i: {
   date: string;
   dueDate: string;
   terms: Terms;
+  /* The Annexure's wording of the description of service, as configured now. */
+  descriptionFormat: string;
   snapshotRevision: number;
   batch: InvoiceBatch;
   milestone: MilestoneTerms & { id: string; expected_date: string | null; invoice_quantity: number };
@@ -104,8 +106,8 @@ export function buildInvoiceContent(i: {
   replaces: { id: string; invoice_number: string } | null;
 }): InvoiceContent {
   const t = i.terms;
-  const workflow = workflowOf(t.annexure.workflow);
-  const description = workflow.describe({
+  const workflow = workflowOf(t.annexure);
+  const description = workflow.describe(i.descriptionFormat, {
     program: t.program.name,
     course: t.course.name,
     batch: i.batch.name,
@@ -149,7 +151,7 @@ export function buildInvoiceContent(i: {
     financial: { ...t.financial, snapshot_revision: i.snapshotRevision },
     line: { ...line, gross: line.gross.toFixed(4) },
     tax,
-    amount_in_words: amountInWords(tax.total),
+    amount_in_words: invoiceAmountInWords(tax.total),
     rate_note: rateNote,
     terms_and_conditions: i.termsAndConditions,
     footer_text: i.footer,

@@ -1,12 +1,23 @@
 import { z } from 'zod';
 import { DATE_METHODS, ELIGIBILITY_TYPES, VERIFICATION_KINDS } from '../../domain/milestones/types';
 import { Api, by } from '../../http/api';
+import { can, userOf } from '../../http/auth';
+import { AppError } from '../../http/errors';
 import { created, ok } from '../../http/respond';
 import { flag, idParams, isoDate, optionalText, percent, reason, text, uuid } from '../../http/schemas';
+import { followUp } from '../batches/start';
 import { milestoneConfigService } from './milestones.service';
 
 /* Milestone configuration (PRD §6.4). */
 export const milestoneConfigApi = new Api('Configuration: milestones');
+
+const dateValue = z
+  .union([z.string(), z.number()])
+  .transform((v) => String(v).trim())
+  .refine((v) => /^-?\d{1,4}(\.\d{1,2})?$/.test(v), 'Must be a number with at most 2 decimals')
+  .nullable()
+  .optional()
+  .default(null);
 
 const item = z
   .object({
@@ -18,13 +29,7 @@ const item = z
     eligibility_type: z.enum(ELIGIBILITY_TYPES),
     eligibility_condition: text('Eligibility condition', 3, 1000),
     date_method: z.enum(DATE_METHODS),
-    date_value: z
-      .union([z.string(), z.number()])
-      .transform((v) => String(v).trim())
-      .refine((v) => /^-?\d{1,4}(\.\d{1,2})?$/.test(v), 'Must be a number with at most 2 decimals')
-      .nullable()
-      .optional()
-      .default(null),
+    date_value: dateValue,
     fixed_date: isoDate('Fixed date').nullable().optional().default(null),
     required_verifications: z.array(z.enum(VERIFICATION_KINDS)).max(7).default([]),
     required_documents: z
@@ -102,7 +107,45 @@ milestoneConfigApi.post(
     notFound: 'Milestone configuration not found',
     body: z.object({ supersede: flag('supersede').optional() }).strict(),
   },
-  async (c) => ok(c.res, await milestoneConfigService.activate(by(c), c.params.id, c.body.supersede ?? false), 'Configuration activated'),
+  async (c) => {
+    const set = await milestoneConfigService.activate(by(c), c.params.id, c.body.supersede ?? false);
+    const more = await followUp(by(c));
+    ok(c.res, set, more ? `Configuration activated.${more}` : 'Configuration activated');
+  },
+);
+
+milestoneConfigApi.post(
+  '/milestone-configs/:id/schedule',
+  {
+    auth: 'user',
+    can: 'milestone_config.activate',
+    summary: 'Changes when each invoice is expected (also: days after the invoice before), as a new version in force from a day. Needs milestone_config.configure too',
+    params: idParams,
+    notFound: 'Milestone configuration not found',
+    body: z
+      .object({
+        effective_from: isoDate('In force from'),
+        items: z
+          .array(
+            z
+              .object({
+                sequence: z.number().int().min(1).max(20),
+                date_method: z.enum(DATE_METHODS),
+                date_value: dateValue,
+                fixed_date: isoDate('Fixed date').nullable().optional().default(null),
+              })
+              .strict(),
+          )
+          .min(1)
+          .max(20),
+      })
+      .strict(),
+  },
+  async (c) => {
+    if (!can(userOf(c.res), 'milestone_config.configure')) throw AppError.forbidden();
+    const set = await milestoneConfigService.schedule(by(c), c.params.id, c.body);
+    ok(c.res, set, `Invoice schedule saved.${await followUp(by(c))}`);
+  },
 );
 
 milestoneConfigApi.post(

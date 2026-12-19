@@ -22,6 +22,8 @@ Object.assign(process.env, {
   SECRETS_KEY: 'dGVzdC1vbmx5LXNlY3JldHMta2V5LTMyLWJ5dGVzISE=',
   BCRYPT_ROUNDS: '4',
   JOBS_ENABLED: 'false',
+  JOBS_TICK_SECONDS: '10',
+  SMTP_HOST: '',
   RATE_LIMIT_MAX: '100000',
   AUTH_RATE_LIMIT_MAX: '1000',
 });
@@ -47,6 +49,10 @@ async function main() {
   const { hashPassword } = await import('../src/lib/secrets');
   const { issueSession } = await import('../src/lib/tokens');
   const { runJob, JOBS } = await import('../src/jobs/jobs');
+  const { startScheduler } = await import('../src/jobs/scheduler');
+  const { replaceMailer } = await import('../src/lib/mailer');
+  /* No mail leaves the demo. */
+  replaceMailer(async (m) => console.log(`[demo] not really sent: "${m.subject}" to ${m.to.join(', ')}`));
 
   const db = await pgliteDatabase();
   useDatabase(db);
@@ -89,9 +95,10 @@ async function main() {
 
   await call('super', 'POST', '/company-profiles', {
     name: 'Demo Training Services Pvt Ltd', address: '1 Example Road, Pune 411001', state: 'Maharashtra', state_code: '27',
+    gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A', bank_name: 'Demo Bank', bank_account_name: 'Demo Training Services Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'DEMO0000001', bank_branch: 'Example Road, Pune',
     email: 'accounts@example.com', phone: '000-0000000', signatory_name: 'A. Signatory', signatory_designation: 'Director',
   });
-  await call('super', 'POST', '/clients', { name: 'Demo Client Department', billing_address: '2 Sample Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', buyer_name: 'Finance Officer' });
+  await call('super', 'POST', '/clients', { name: 'Demo Client Department', billing_address: '2 Sample Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5', buyer_name: 'Finance Officer', vendor_code: 'V-1001' });
   await call('super', 'POST', '/clients', { name: 'Demo Client (Gujarat)', billing_address: '3 Sample Street, Ahmedabad 380001', state: 'Gujarat', state_code: '24' });
 
   const programs: Record<string, string> = {};
@@ -225,8 +232,58 @@ async function main() {
   records = [{ ...records[0], quantity: 28 }, records[1]!];
   await call('super', 'POST', `/api-configs/${config.id}/sync`);
 
+  /*
+   * IPP, pretended: its batches that were started, as docs/IPP_REQUIREMENT_STARTED_BATCHES.md describes the answer. Annexure 3
+   * is one a user adds: 50% on the first day, 40% on the 15th day, 10% on placement, with automatic invoices.
+   */
+  const third = await call<Json & { rules: { milestone_types: Record<string, string[]> } }>('super', 'POST', '/annexure-types', { name: 'Annexure 3', description: '50% on the first day, 40% on the 15th day, 10% on placement' });
+  await call('super', 'PATCH', `/annexure-types/${third.id}`, { rules: { ...third.rules, milestone_types: { ...third.rules.milestone_types, COMMENCEMENT: [] } }, auto_invoice: true, invoice_mail_to: ['accounts@example.com'] });
+  const item = (sequence: number, name: string, percentage: string, over: object) => ({ sequence, code: `M${sequence}`, name, percentage, ...over });
+  const terms = await call('super', 'POST', '/milestone-configs', {
+    annexure_type_id: third.id, name: 'Annexure 3: payment terms', effective_from: '2026-11-13',
+    items: [
+      item(1, 'First day', '50', { eligibility_type: 'COMMENCEMENT', eligibility_condition: 'On the first day of the course', date_method: 'START_DATE' }),
+      item(2, 'Fifteenth day', '40', { eligibility_type: 'CUSTOM', eligibility_condition: 'On the 15th day of the course', date_method: 'DAYS_FROM_START', date_value: '14' }),
+      item(3, 'Placement', '10', { eligibility_type: 'PLACEMENT', eligibility_condition: 'After placement', date_method: 'DAYS_FROM_END', date_value: '90', placement_threshold: '75' }),
+    ],
+  });
+  await call('super', 'POST', `/milestone-configs/${terms.id}/activate`, {});
+  const web = { id: 'd0000000-0000-4000-8000-000000000001', code: 'WEB_DEV', name: 'Web Development' };
+  const java = { id: 'd0000000-0000-4000-8000-000000000002', code: 'JAVA', name: 'Java Programming' };
+  const webNashik = { id: 'd0000000-0000-4000-8000-000000000003', code: 'WEB_DEV_2', name: 'Web Development' };
+  const started = (n: number, c: typeof web, centre: string, start: number, size: number, students: number) => ({
+    id: `e0000000-0000-4000-8000-00000000000${n}`, code: `IPP-B-000${n}`, name: `IPP ${c.code} ${n}`, status: 'ONGOING', program: { code: 'IPP', name: '3 Month Internship Placement Program' }, course: c,
+    centre: { id: `c-${centre}`, code: centre.toUpperCase(), name: `${centre} Centre` }, district: { id: `d-${centre}`, name: centre }, size, students,
+    start_date: day(start), end_date: day(start + 90), started_at: `${day(start)}T04:30:00.000Z`, ended_at: null, updated_at: `${day(start)}T04:30:00.000Z`,
+  });
+  const ipp: object[] = [started(1, web, 'Pune', -15, 30, 28), started(2, java, 'Pune', 0, 25, 25)];
+  const ippApi = http.createServer((_q, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ success: true, status: 200, message: 'Data retrieved successfully', data: ipp, meta: { total: ipp.length } }));
+  });
+  await new Promise<void>((resolve) => ippApi.listen(0, '127.0.0.1', resolve));
+  const ippConfig = await call('super', 'POST', '/api-configs', {
+    name: 'Demo IPP started batches', base_url: `http://127.0.0.1:${(ippApi.address() as AddressInfo).port}`, endpoint: '/api/v1/ipp/integrations/invoicing/batches', records_path: 'data', auth_type: 'BEARER',
+    credentials: { token: 'demo-only-key-0123456789-0123456789' }, request_params: { started_from: day(-60) },
+    field_mapping: {
+      external_id: 'id', batch_code: 'code', name: 'name', program_code: 'program.code', program_name: 'program.name', course_external_id: 'course.id', course_code: 'course.code', course_name: 'course.name',
+      centre_code: 'centre.code', centre_name: 'centre.name', district_name: 'district.name', batch_quantity: 'size', approved_quantity: 'students', start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
+    },
+    sync_frequency_minutes: 1, auto_start: true, is_enabled: true,
+  });
+  await call('super', 'POST', `/api-configs/${ippConfig.id}/sync`);
+  /* Web Development is configured, so its batch goes on by itself; Java waits; the second Web Development has to be confirmed. */
+  const webCourse = (await call<(Json & { name: string })[]>('super', 'GET', '/courses')).find((c) => c.name === web.name)!;
+  const webFee = await call('super', 'POST', '/financial-configs', { course_id: webCourse.id, annexure_type_id: third.id, fee_per_student: '15000.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
+  await call('super', 'POST', `/financial-configs/${webFee.id}/activate`, {});
+  ipp.push(started(3, webNashik, 'Nashik', -1, 30, 30));
+  /* One student fewer there: taken over here, with a log row by the system. */
+  ipp[0] = { ...ipp[0], students: 27 };
+  await call('super', 'POST', `/api-configs/${ippConfig.id}/sync`);
+
   setToday(null);
   await refresh();
+  const stopJobs = startScheduler();
 
   console.log(`
 SARTHI Invoicing demo API: http://localhost:${env.PORT}/api/v1  (documentation: /api/v1/docs)
@@ -238,7 +295,9 @@ ${Object.values(USERS).map(([, email, role]) => `  ${email.padEnd(24)} ${role}`)
 `);
 
   const stop = () => {
+    stopJobs();
     api.close();
+    ippApi.close();
     server.close(() => void db.close().finally(() => process.exit(0)));
     server.closeAllConnections();
   };

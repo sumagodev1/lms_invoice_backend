@@ -2,6 +2,9 @@ import { database, json, one, rows, transaction, type Db } from '../../db/databa
 import { workflowOf } from '../../domain/invoicing';
 import { neededKinds } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
+import { refreshCounts } from '../invoices/invoices.service';
+import { annexureOfCourse } from './start';
+import { studentsFromSql } from './students';
 import { initializeFinancialWorkflow, PROBLEM_TEXT, refreshBatch, resolveTerms, reviseTerms, type Terms } from '../../domain/milestones/engine';
 import type { MilestoneTerms } from '../../domain/milestones/types';
 import type { By } from '../../http/api';
@@ -46,6 +49,7 @@ interface BatchRow {
   name: string | null;
   batch_quantity: number | null;
   approved_quantity: number | null;
+  students_from: string | null;
   start_date: string | null;
   end_date: string | null;
   annexure_type_id: string | null;
@@ -65,6 +69,14 @@ interface BatchRow {
   field_sources: Record<string, string>;
   last_synced_at: Date | null;
   remarks: string | null;
+  /* As the other system has them. */
+  external_code: string | null;
+  external_course: { id: string | null; code: string | null; name: string | null } | null;
+  centre_code: string | null;
+  centre_name: string | null;
+  district_name: string | null;
+  external_started_at: Date | null;
+  external_ended_at: Date | null;
   open_conflicts: number;
   snapshot_revision: number | null;
   milestones: { code: string; name: string; percentage: string; status: string; can_generate: boolean; invoice_quantity: number; expected_date: string | null }[];
@@ -75,7 +87,8 @@ interface BatchRow {
 const SELECT = `SELECT b.id, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, c.code AS course_code, b.name,
     b.batch_quantity, b.approved_quantity, b.start_date, b.end_date, b.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name,
     b.client_po_number, b.client_po_line_item, b.client_id, cl.name AS client_name, b.status, b.approved_at, ua.name AS approved_by_name, b.cancelled_at, b.cancel_reason, b.source, b.external_id,
-    b.field_sources, b.last_synced_at, b.remarks,
+    b.field_sources, b.last_synced_at, b.remarks, b.external_code, b.external_course, b.centre_code, b.centre_name, b.district_name,
+    b.external_started_at, b.external_ended_at, ${studentsFromSql('b')} AS students_from,
     (SELECT count(*) FROM batch_sync_conflicts x WHERE x.batch_id = b.id AND x.status = 'OPEN')::int AS open_conflicts,
     (SELECT max(s.revision) FROM batch_financial_snapshots s WHERE s.batch_id = b.id) AS snapshot_revision,
     coalesce((SELECT json_agg(json_build_object('code', m.code, 'name', m.name, 'percentage', m.percentage::text, 'status', m.status,
@@ -112,19 +125,19 @@ export async function getBatch(id: string, db?: Db) {
     [id],
     db,
   );
-  const own = await rows<MilestoneTerms & { workflow: string }>(
-    `SELECT t.workflow, m.id, m.sequence, m.code, m.name, m.description, m.percentage::text, m.eligibility_type, m.eligibility_condition,
+  const own = await rows<MilestoneTerms & { annexure: Terms['annexure'] }>(
+    `SELECT s.terms->'annexure' AS annexure, m.id, m.sequence, m.code, m.name, m.description, m.percentage::text, m.eligibility_type, m.eligibility_condition,
             m.date_method, m.date_value::text, m.fixed_date, m.expected_date, m.required_verifications, m.required_documents,
             m.requires_approval, m.placement_threshold::text, m.not_payable_after_days, m.payment_terms_days, m.invoice_quantity,
             m.invoice_quantity_source, m.status, m.can_generate, m.blockers, m.not_eligible, m.not_eligible_reason, m.not_eligible_at,
             u.name AS not_eligible_by_name, m.status_refreshed_at
-     FROM batch_milestones m JOIN batches b ON b.id = m.batch_id JOIN annexure_types t ON t.id = b.annexure_type_id
+     FROM batch_milestones m JOIN batch_financial_snapshots s ON s.id = m.snapshot_id
      LEFT JOIN users u ON u.id = m.not_eligible_by WHERE m.batch_id = $1 ORDER BY m.sequence`,
     [id],
     db,
   );
-  /* needed_verifications: those its Annexure always needs for the type, plus those its configuration adds. */
-  const milestones = own.map(({ workflow, ...m }) => ({ ...m, needed_verifications: neededKinds(workflowOf(workflow), m as unknown as MilestoneTerms) }));
+  /* needed_verifications: those its Annexure's rules (of the batch's own terms) ask for the type, plus those its configuration adds. */
+  const milestones = own.map(({ annexure, ...m }) => ({ ...m, needed_verifications: neededKinds(workflowOf(annexure).rules, m) }));
   const conflicts = await rows(
     `SELECT id, field, local_value, api_value, detected_at FROM batch_sync_conflicts WHERE batch_id = $1 AND status = 'OPEN' ORDER BY detected_at`,
     [id],
@@ -242,10 +255,13 @@ export const batchesService = {
 
   get: (id: string) => getBatch(id),
 
-  create(who: By, body: BatchInput) {
+  create(who: By, given: Omit<BatchInput, 'annexure_type_id'> & { annexure_type_id?: string }) {
     return unique(() =>
       transaction(async (tx) => {
         const errors: { field: string; message: string }[] = [];
+        const annexure = given.annexure_type_id ?? (await annexureOfCourse(tx, given.course_id, given.start_date));
+        if (!annexure) errors.push({ field: 'body.annexure_type_id', message: 'Choose the Annexure: the course does not have exactly one configured for this start date' });
+        const body: BatchInput = { ...given, annexure_type_id: annexure ?? '' };
         checkValues(body, errors);
         await checkRefs(tx, body, errors);
         if (errors.length) throw AppError.validation(errors);
@@ -300,6 +316,8 @@ export const batchesService = {
           remarks: body.remarks === undefined ? before.remarks : body.remarks,
         };
         const errors: { field: string; message: string }[] = [];
+        if (before.students_from && next.approved_quantity !== before.approved_quantity)
+          errors.push({ field: 'body.approved_quantity', message: `The number of students is kept in ${before.students_from}: change it there. The count of one invoice can be changed in Course Invoicing` });
         checkValues(next as Partial<BatchInput>, errors);
         await checkRefs(tx, { program_id: next.program_id ?? undefined, course_id: body.course_id || body.program_id ? (next.course_id ?? undefined) : undefined, annexure_type_id: body.annexure_type_id, client_id: body.client_id ?? undefined }, errors);
         if (errors.length) throw AppError.validation(errors);
@@ -322,7 +340,7 @@ export const batchesService = {
         delete d.before.updated_at;
         delete d.after.updated_at;
         await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: d.before, after: d.after, reason });
-        if (status === 'APPROVED') await refreshBatch(tx, id);
+        if (status === 'APPROVED') await refreshCounts(tx, who, id, reason!);
         return getBatch(id, tx);
       }),
     );

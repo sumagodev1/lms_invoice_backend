@@ -47,9 +47,16 @@ export function indianWords(n: number): string {
     .join(' ');
 }
 
+const inWords = (amount: string): { rupees: string; paise: string } => {
+  const [rupees = '0', paise = '00'] = dec(amount).abs().toDecimalPlaces(2).toFixed(2).split('.');
+  return { rupees: indianWords(Number(rupees)), paise: Number(paise) ? ` and ${upTo99(Number(paise))} Paise` : '' };
+};
 export function amountInWords(amount: string): string {
-  const fixed = dec(amount).abs().toDecimalPlaces(2).toFixed(2);
-  const [rupees = '0', paise = '00'] = fixed.split('.');
-  const p = Number(paise);
-  return `Rupees ${indianWords(Number(rupees))}${p ? ` and ${upTo99(p)} Paise` : ''} Only`;
+  const w = inWords(amount);
+  return `Rupees ${w.rupees}${w.paise} Only`;
+}
+/* As the sample tax invoice puts it: One Lakh Eight Thousand Three Hundred Sixty Three Rupees and Thirty Three Paise Only. */
+export function invoiceAmountInWords(amount: string): string {
+  const w = inWords(amount);
+  return `${w.rupees} Rupees${w.paise} Only`;
 }

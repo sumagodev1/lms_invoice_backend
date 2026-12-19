@@ -1,5 +1,6 @@
 import { json, one, rows, transaction, type Db } from '../../db/database';
 import { workflowOf } from '../../domain/invoicing';
+import type { AnnexureSource } from '../../domain/invoicing/rules';
 import { neededKinds } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
 import { refreshBatch } from '../../domain/milestones/engine';
@@ -62,13 +63,14 @@ async function get(id: string, db?: Db) {
 
 /* The issued invoices of a batch that were issued on a verification of this kind: such a verification stays. */
 async function invoicesRelyingOn(db: Db, batchId: string, kind: VerificationKind): Promise<string[]> {
-  const list = await rows<{ invoice_number: string; workflow: string; eligibility_type: MilestoneTerms['eligibility_type']; required_verifications: VerificationKind[] }>(
-    `SELECT i.invoice_number, i.workflow, m.eligibility_type, m.required_verifications
-     FROM invoices i JOIN batch_milestones m ON m.id = i.milestone_id WHERE i.batch_id = $1 AND i.status = 'ISSUED'`,
+  const list = await rows<{ invoice_number: string; annexure: AnnexureSource } & Pick<MilestoneTerms, 'eligibility_type' | 'required_verifications'>>(
+    `SELECT i.invoice_number, s.terms->'annexure' AS annexure, m.eligibility_type, m.required_verifications
+     FROM invoices i JOIN batch_milestones m ON m.id = i.milestone_id JOIN batch_financial_snapshots s ON s.id = i.snapshot_id
+     WHERE i.batch_id = $1 AND i.status = 'ISSUED'`,
     [batchId],
     db,
   );
-  return list.filter((x) => neededKinds(workflowOf(x.workflow), x as unknown as MilestoneTerms).includes(kind)).map((x) => x.invoice_number);
+  return list.filter((x) => neededKinds(workflowOf(x.annexure).rules, x).includes(kind)).map((x) => x.invoice_number);
 }
 
 const lockVerification = async (db: Db, id: string) => {

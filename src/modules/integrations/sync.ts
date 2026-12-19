@@ -1,9 +1,13 @@
+import { createHash } from 'node:crypto';
 import { database, json, one, rows, type Db } from '../../db/database';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { withJobLock } from '../../jobs/locks';
 import { audit } from '../../lib/audit';
+import { notify } from '../automation/notifications.service';
+import { advanceBatches, annexureOfCourse } from '../batches/start';
+import { refreshCounts } from '../invoices/invoices.service';
 import { parseDate } from '../../lib/dates';
 import { logger } from '../../lib/logger';
 import { ApiCallError, fetchRecords, pathValue, type ApiConfigRow, type Mappable } from './client';
@@ -17,8 +21,9 @@ import { ApiCallError, fetchRecords, pathValue, type ApiConfigRow, type Mappable
  *   a difference for review;
  * - on an Approved batch nothing changes by itself: every different value becomes a difference for review (Q-27);
  * - a Cancelled batch is left alone.
- * Masters (programs, courses) are never created from the API: a course that cannot be found leaves the course empty, with a
- * warning in the sync log.
+ * Programs and courses are added from the API only where the connection says so (auto_start). There a course is recognised by its
+ * id, by a confirmed link, or by its code; one that only has the name of a course here waits in the lobby until somebody says
+ * whether it is the same. Without auto_start a course that cannot be found leaves the course empty, with a warning in the log.
  */
 type Field = 'name' | 'course_id' | 'batch_quantity' | 'approved_quantity' | 'start_date' | 'end_date' | 'annexure_type_id';
 const FIELDS: Field[] = ['name', 'course_id', 'batch_quantity', 'approved_quantity', 'start_date', 'end_date', 'annexure_type_id'];
@@ -27,6 +32,18 @@ interface Incoming {
   external_id: string;
   values: Partial<Record<Field, unknown>>;
   program_id: string | null;
+  info: Info;
+}
+
+/* What is shown of the batch and is no part of its terms; taken over at every sync. */
+interface Info {
+  external_code: string | null;
+  external_course: { id: string | null; code: string | null; name: string | null } | null;
+  centre_code: string | null;
+  centre_name: string | null;
+  district_name: string | null;
+  external_started_at: string | null;
+  external_ended_at: string | null;
 }
 
 interface LogEntry {
@@ -62,7 +79,7 @@ const present = (v: unknown) => v !== undefined && v !== null && !(typeof v === 
 const str = (v: unknown) => String(v).trim();
 
 /* Reads one record through the mapping; problems with single values are warnings and the value is left out. */
-async function read(db: Db, c: ApiConfigRow, record: unknown, warn: (m: string) => void): Promise<Incoming> {
+async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, warn: (m: string) => void): Promise<Incoming> {
   const raw = (f: Mappable) => {
     const p = c.field_mapping[f];
     return p ? pathValue(record, p) : undefined;
@@ -116,12 +133,19 @@ async function read(db: Db, c: ApiConfigRow, record: unknown, warn: (m: string) 
         : ['lower(name) = lower($1)', str(pname)];
     const p = await one<{ id: string }>(`SELECT id FROM programs WHERE ${sql} AND deleted_at IS NULL`, [v], db);
     if (p) program_id = p.id;
+    else if (c.auto_start) program_id = await addProgram(db, who, { id: short(pid, 120), code: short(pcode, 40), name: short(pname, 200) }, warn);
     else warn(`Program "${v}" not found in SARTHI`);
   }
 
   /* Course: by third-party id, else code, else name (within the program when known). */
   const cid = raw('course_external_id'), ccode = raw('course_code'), cname = raw('course_name');
-  if (present(cid) || present(ccode) || present(cname)) {
+  if (c.auto_start && present(cid)) {
+    const course = await recogniseCourse(db, who, { id: str(cid), code: short(ccode, 40), name: short(cname, 300) }, program_id, warn);
+    if (course) {
+      values.course_id = course.id;
+      program_id = course.program_id;
+    }
+  } else if (present(cid) || present(ccode) || present(cname)) {
     const [sql, v] = present(cid)
       ? ['external_id = $1', str(cid)]
       : present(ccode)
@@ -144,8 +168,125 @@ async function read(db: Db, c: ApiConfigRow, record: unknown, warn: (m: string) 
     if (t) values.annexure_type_id = t.id;
     else warn(`Annexure type "${str(acode)}" not found`);
   }
-  return { external_id, values, program_id };
+  const moment = (f: 'started_at' | 'ended_at') => {
+    const v = raw(f);
+    if (!present(v)) return null;
+    const at = new Date(typeof v === 'number' ? v : str(v));
+    if (!Number.isNaN(at.getTime())) return at.toISOString();
+    warn(`${f} "${str(v)}" is not a date and time; left out`);
+    return null;
+  };
+  const info: Info = {
+    external_code: short(raw('batch_code'), 60),
+    external_course: present(cid) || present(ccode) || present(cname) ? { id: short(cid, 120), code: short(ccode, 120), name: short(cname, 300) } : null,
+    centre_code: short(raw('centre_code'), 60),
+    centre_name: short(raw('centre_name'), 200),
+    district_name: short(raw('district_name'), 200),
+    external_started_at: moment('started_at'),
+    external_ended_at: moment('ended_at'),
+  };
+  return { external_id, values, program_id, info };
 }
+
+const short = (v: unknown, max: number): string | null => (present(v) ? str(v).slice(0, max) : null);
+
+interface Named {
+  code: string | null;
+  name: string | null;
+}
+
+/* The program by its code or its name (its id is not known here), else a new one. Only with auto_start. */
+async function addProgram(db: Db, who: By | null, p: Named & { id: string | null }, warn: (m: string) => void): Promise<string | null> {
+  const find = () =>
+    one<{ id: string }>(
+      `SELECT id FROM programs WHERE deleted_at IS NULL AND (lower(code) = lower($1) OR lower(name) = lower($2))
+       ORDER BY (lower(code) = lower($1)) DESC NULLS LAST LIMIT 1`,
+      [p.code ?? '', p.name ?? ''],
+      db,
+    );
+  const known = await find();
+  if (known) return known.id;
+  if (!p.name || p.name.length < 2) {
+    warn('The program is not known here and its name is missing');
+    return null;
+  }
+  const r = await one<{ id: string }>(
+    `INSERT INTO programs (name, code, source, external_id) VALUES ($1, $2, 'API', $3) ON CONFLICT DO NOTHING RETURNING id`,
+    [p.name, p.code, p.id],
+    db,
+  );
+  if (!r) return (await find())?.id ?? null;
+  await audit(db, who, { action: 'program.create', entity: 'program', recordId: r.id, after: { name: p.name, code: p.code, external_id: p.id, source: 'API' } });
+  return r.id;
+}
+
+/*
+ * The course of here that a course of the other system is: by its id or a confirmed link, else by its code, else a new one. null
+ * when a course here only has the same name: two courses there may share a name, so a person says whether it is the same.
+ */
+async function recogniseCourse(db: Db, who: By | null, there: Named & { id: string }, programId: string | null, warn: (m: string) => void) {
+  const known = await one<{ id: string; program_id: string }>(
+    `SELECT c.id, c.program_id FROM courses c WHERE c.deleted_at IS NULL
+       AND (c.external_id = $1 OR c.id IN (SELECT course_id FROM course_links WHERE external_id = $1))
+     ORDER BY (c.external_id = $1) DESC NULLS LAST LIMIT 1`,
+    [there.id],
+    db,
+  );
+  if (known) return known;
+  if (there.code) {
+    const coded = await one<{ id: string; program_id: string }>(
+      'SELECT id, program_id FROM courses WHERE deleted_at IS NULL AND external_id IS NULL AND lower(code) = lower($1) AND ($2::uuid IS NULL OR program_id = $2)',
+      [there.code, programId],
+      db,
+    );
+    if (coded) {
+      await db.query(
+        `INSERT INTO course_links (external_id, external_name, course_id, created_by) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (external_id) DO UPDATE SET external_name = EXCLUDED.external_name, course_id = EXCLUDED.course_id, created_at = now(), created_by = EXCLUDED.created_by`,
+        [there.id, there.name, coded.id, who?.id ?? null],
+      );
+      await audit(db, who, { action: 'course.link', entity: 'course', recordId: coded.id, after: { external_course: there } });
+      return coded;
+    }
+  }
+  if (!there.name || there.name.length < 2 || !programId) {
+    warn(programId ? 'The course is not known here and its name is missing' : 'The program is not known, so the course could not be added');
+    return null;
+  }
+  if (await one('SELECT 1 FROM courses WHERE deleted_at IS NULL AND program_id = $1 AND lower(name) = lower($2)', [programId, there.name], db)) return null;
+  const codeTaken = there.code ? !!(await one('SELECT 1 FROM courses WHERE deleted_at IS NULL AND lower(code) = lower($1)', [there.code], db)) : true;
+  const r = (await one<{ id: string }>(
+    `INSERT INTO courses (program_id, name, code, source, external_id) VALUES ($1, $2, $3, 'API', $4) RETURNING id`,
+    [programId, there.name, codeTaken ? null : there.code, there.id],
+    db,
+  ))!;
+  await audit(db, who, { action: 'course.create', entity: 'course', recordId: r.id, after: { program_id: programId, ...there, source: 'API' } });
+  return { id: r.id, program_id: programId };
+}
+
+/* A value the other system does not give keeps what is here. */
+const saveInfo = (db: Db, c: ApiConfigRow, id: string, i: Info) =>
+  db.query(
+    `UPDATE batches SET last_synced_at = now(), api_configuration_id = $2, external_code = coalesce($3, external_code),
+       external_course = coalesce($4::jsonb, external_course), centre_code = coalesce($5, centre_code), centre_name = coalesce($6, centre_name),
+       district_name = coalesce($7, district_name), external_started_at = coalesce($8::timestamptz, external_started_at),
+       external_ended_at = coalesce($9::timestamptz, external_ended_at)
+     WHERE id = $1`,
+    [
+      id, c.id, i.external_code, i.external_course ? json(i.external_course) : null, i.centre_code, i.centre_name, i.district_name,
+      i.external_started_at, i.external_ended_at,
+    ],
+  );
+
+const FIELD_TEXT: Record<Field, string> = {
+  name: 'name',
+  course_id: 'course',
+  batch_quantity: 'batch quantity',
+  approved_quantity: 'number of candidates',
+  start_date: 'start date',
+  end_date: 'end date',
+  annexure_type_id: 'Annexure',
+};
 
 async function openConflict(db: Db, who: By | null, b: Local, field: Field, local: unknown, apiValue: unknown, logId: string): Promise<boolean> {
   /* A difference the user dismissed for this same API value is not raised again. */
@@ -165,12 +306,19 @@ async function openConflict(db: Db, who: By | null, b: Local, field: Field, loca
     db,
   );
   if (!r) return false;
+  await notify(db, {
+    kind: 'BATCH_CHANGED',
+    key: `changed:${r.id}:${createHash('sha256').update(String(json(apiValue))).digest('hex').slice(0, 16)}`,
+    title: `The ${FIELD_TEXT[field]} of ${b.name ?? 'a batch'} is different in the other system`,
+    body: 'Nothing was changed here. Open the batch to take the new value or keep the one here.',
+    batchId: b.id,
+  });
   await audit(db, who, { action: 'batch_conflict.open', entity: 'batch_conflict', recordId: r.id, after: { batch_id: b.id, field, local_value: local, api_value: apiValue } });
   return true;
 }
 
 async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, logId: string, warn: (m: string) => void, seen: Set<string>) {
-  const inc = await read(db, c, record, warn);
+  const inc = await read(db, who, c, record, warn);
   if (seen.has(inc.external_id)) throw new Skip('The same third-party id appears more than once in the answer; only the first is used');
   seen.add(inc.external_id);
   let b = await one<Local>(`SELECT ${LOCAL_COLUMNS} FROM batches WHERE external_id = $1 FOR UPDATE`, [inc.external_id], db);
@@ -189,6 +337,8 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
     const sources = Object.fromEntries(Object.keys(inc.values).map((k) => [k, 'API']));
     if (inc.program_id) sources.program_id = 'API';
     const v = inc.values;
+    /* Without an Annexure from the API, the one configured for the course. The API may still name another later. */
+    if (!v.annexure_type_id && typeof v.course_id === 'string') v.annexure_type_id = (await annexureOfCourse(db, v.course_id, (v.start_date as string | undefined) ?? null)) ?? undefined;
     const created = (await one<{ id: string }>(
       `INSERT INTO batches (program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
          source, external_id, field_sources, last_synced_at)
@@ -197,22 +347,29 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
         v.end_date ?? null, v.annexure_type_id ?? null, inc.external_id, json(sources)],
       db,
     ))!;
+    await saveInfo(db, c, created.id, inc.info);
     await audit(db, who, { action: 'batch.sync_create', entity: 'batch', recordId: created.id, after: { external_id: inc.external_id, ...v, program_id: inc.program_id, sync_log_id: logId } });
     return { outcome: 'created' as Outcome, conflicts: 0 };
   }
 
-  if (b.status === 'CANCELLED') {
-    await db.query('UPDATE batches SET last_synced_at = now() WHERE id = $1', [b.id]);
-    return { outcome: 'unchanged' as Outcome, conflicts: 0 };
-  }
+  await saveInfo(db, c, b.id, inc.info);
+  if (b.status === 'CANCELLED') return { outcome: 'unchanged' as Outcome, conflicts: 0 };
 
   const set: Partial<Record<Field | 'program_id', unknown>> = {};
   const sources = { ...b.field_sources };
   let conflicts = 0;
+  /* The students are kept in the system a batch starts in: its number counts, also after approval (OPEN_QUESTIONS Q-50). */
+  let students: number | null = null;
   for (const f of FIELDS) {
     if (!(f in inc.values)) continue;
     const api = inc.values[f];
     if (b[f] === api) continue;
+    if (f === 'approved_quantity' && c.auto_start && typeof api === 'number' && api > 0 && (b.status === 'DRAFT' || api <= (b.batch_quantity ?? 0))) {
+      sources[f] = 'API';
+      if (b.status === 'DRAFT') set[f] = api;
+      else students = api;
+      continue;
+    }
     if (b.status === 'DRAFT' && sources[f] !== 'MANUAL') {
       set[f] = api;
       sources[f] = 'API';
@@ -238,6 +395,7 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
     delete set.approved_quantity;
     delete set.batch_quantity;
   }
+  if (students !== null) await takeStudents(db, who, c, b, students, sources, logId);
   const keys = Object.keys(set) as (Field | 'program_id')[];
   if (keys.length || linked) {
     const assignments = keys.map((k, i) => `${k} = $${i + 4}`);
@@ -255,8 +413,31 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
     });
     return { outcome: 'updated' as Outcome, conflicts };
   }
-  await db.query('UPDATE batches SET last_synced_at = now() WHERE id = $1', [b.id]);
-  return { outcome: 'unchanged' as Outcome, conflicts };
+  return { outcome: (students !== null ? 'updated' : 'unchanged') as Outcome, conflicts };
+}
+
+/*
+ * Another number of students for a batch that runs here: taken over at once. Milestones without an invoice follow (logged, with
+ * their amounts) unless a user set their count; issued invoices stay as they are.
+ */
+async function takeStudents(db: Db, who: By | null, c: ApiConfigRow, b: Local, students: number, sources: Record<string, string>, logId: string) {
+  await db.query('UPDATE batches SET approved_quantity = $2, field_sources = $3::jsonb, updated_at = now() WHERE id = $1', [b.id, students, json(sources)]);
+  await db.query(
+    "UPDATE batch_sync_conflicts SET status = 'ACCEPTED', resolved_at = now(), resolution_note = 'Taken over by the system' WHERE batch_id = $1 AND field = 'approved_quantity' AND status = 'OPEN'",
+    [b.id],
+  );
+  await audit(db, who, {
+    action: 'batch.students_from_api', entity: 'batch', recordId: b.id, before: { approved_quantity: b.approved_quantity },
+    after: { approved_quantity: students, sync_log_id: logId }, reason: `The number of students changed in ${c.name}`,
+  });
+  await refreshCounts(db, null, b.id, `The number of students changed in ${c.name}`);
+  await notify(db, {
+    kind: 'STUDENTS_CHANGED',
+    key: `students:${b.id}:${logId}`,
+    title: `${b.name ?? 'A batch'} now has ${students} student${students === 1 ? '' : 's'} (${b.approved_quantity ?? 'not known'} before)`,
+    body: `Taken over from ${c.name}. Milestones without an invoice follow, unless a user set their count. Issued invoices stay as they are.`,
+    batchId: b.id,
+  });
 }
 
 export interface SyncResult {
@@ -344,6 +525,8 @@ async function run(c: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', who: By | n
      WHERE id = $1`,
     [c.id, result.status === 'FAILED' ? 'FAILED' : 'OK', result.error_message],
   );
+  /* A scheduled run that found nothing new is in the sync log only. */
+  if (trigger === 'SCHEDULED' && !result.created && !result.updated && !result.conflicts) return result;
   await audit(db, who, {
     action: 'api.sync',
     entity: 'api_configuration',
@@ -354,7 +537,7 @@ async function run(c: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', who: By | n
 }
 
 export const CONFIG_COLUMNS = `id, name, base_url, endpoint, http_method, auth_type, auth_header_name, credentials_encrypted, request_params,
-  records_path, field_mapping, date_format, timeout_ms`;
+  records_path, field_mapping, date_format, timeout_ms, auto_start`;
 
 /* Runs one synchronization of a configuration (one at a time per configuration). */
 export async function syncConfiguration(configId: string, trigger: 'MANUAL' | 'SCHEDULED', who: By | null): Promise<SyncResult> {
@@ -367,6 +550,9 @@ export async function syncConfiguration(configId: string, trigger: 'MANUAL' | 'S
   if (trigger === 'SCHEDULED' && !c.is_enabled) throw AppError.state('This API configuration is switched off.');
   const r = await withJobLock(database(), `api-sync:${configId}`, Math.ceil(c.timeout_ms / 1000) + 600, () => run(c, trigger, who));
   if (!r.ran) throw AppError.conflict('A synchronization of this configuration is already running.');
+  /* What has just arrived goes on at once. */
+  if (r.result.created || r.result.updated)
+    await advanceBatches(who).catch((err) => logger.error({ err }, 'taking the new batches over failed; the scheduled job tries again'));
   return r.result;
 }
 

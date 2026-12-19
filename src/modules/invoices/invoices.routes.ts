@@ -14,7 +14,7 @@ invoicesApi.get(
   {
     auth: 'user',
     can: 'invoices.view',
-    summary: 'The batch-wise invoicing grid: approved batches with their milestones (from configuration), status and invoice',
+    summary: 'The invoicing grid: course, dates and milestones (from configuration) of each batch, with what each would be invoiced at, its invoice, and who last changed its student count',
     query: z
       .object({
         ...paging,
@@ -90,8 +90,10 @@ invoicesApi.post(
     status: 201,
     params: idParams,
     notFound: 'Milestone not found',
+    /* The total the user was shown: refused (409) when it is no longer that. */
+    body: z.object({ expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00').optional() }).strict(),
   },
-  async (c) => created(c.res, await invoicesService.generate(by(c), c.params.id), 'Invoice generated'),
+  async (c) => created(c.res, await invoicesService.generate(by(c), c.params.id, c.body.expected_total), 'Invoice generated'),
 );
 
 invoicesApi.get(
@@ -126,6 +128,21 @@ invoicesApi.get(
   '/invoices/:id',
   { auth: 'user', can: 'invoices.view', summary: 'One invoice with everything it prints', params: idParams, notFound: 'Invoice not found' },
   async (c) => ok(c.res, await invoicesService.get(c.params.id)),
+);
+
+invoicesApi.post(
+  '/invoices/:id/mail',
+  {
+    auth: 'user',
+    can: 'invoices.generate',
+    summary: 'Mails an issued invoice with its PDF to the addresses configured for its Annexure (within a minute)',
+    params: idParams,
+    notFound: 'Invoice not found',
+  },
+  async (c) => {
+    const r = await invoicesService.mail(by(c), c.params.id);
+    ok(c.res, r, `The invoice is being mailed to ${r.to.join(', ')}`);
+  },
 );
 
 invoicesApi.get(

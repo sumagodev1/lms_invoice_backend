@@ -93,7 +93,7 @@ describe('approval starts the financial workflow', () => {
     expect((await milestonesOf(t, batchId)).map((m) => m.invoice_quantity)).toEqual([25, 25, 25]);
   });
 
-  it('without a financial configuration the batch is approved, and milestones come once it exists', async () => {
+  it('without a financial configuration the batch is approved, and milestones come by themselves once it exists', async () => {
     const ids = await makeCourse(t);
     const id = await makeBatch(t, ids, 'ANNEXURE_1');
     const r = await t.as('super').post(`/batches/${id}/approve`);
@@ -101,9 +101,9 @@ describe('approval starts the financial workflow', () => {
     expect(r.body.data.financial).toEqual({ initialized: false, problem: expect.stringMatching(/No active financial configuration/) });
     expect((await t.as('super').post(`/batches/${id}/initialize`)).status).toBe(409);
     await makeFinancialConfig(t, ids.courseId, 'ANNEXURE_1');
-    const init = await t.as('super').post(`/batches/${id}/initialize`);
-    expect(init.status).toBe(200);
-    expect(init.body.data.milestones).toHaveLength(3);
+    expect(await milestonesOf(t, id)).toHaveLength(3);
+    /* There is nothing left to start by hand. */
+    expect((await t.as('super').post(`/batches/${id}/initialize`)).status).toBe(409);
   });
 
   it('an incomplete draft cannot be approved', async () => {

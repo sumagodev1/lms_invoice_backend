@@ -10,7 +10,7 @@ export const ELIGIBILITY_TYPES = [
 ] as const;
 export type EligibilityType = (typeof ELIGIBILITY_TYPES)[number];
 
-export const DATE_METHODS = ['START_DATE', 'PERCENT_OF_DURATION', 'DAYS_FROM_START', 'END_DATE', 'DAYS_FROM_END', 'FIXED_DATE'] as const;
+export const DATE_METHODS = ['START_DATE', 'PERCENT_OF_DURATION', 'DAYS_FROM_START', 'END_DATE', 'DAYS_FROM_END', 'FIXED_DATE', 'DAYS_AFTER_PREVIOUS'] as const;
 export type DateMethod = (typeof DATE_METHODS)[number];
 
 export const VERIFICATION_KINDS = ['COMMENCEMENT', 'MID_COURSE', 'COMPLETION', 'CERTIFICATION', 'ASSESSMENT', 'PLACEMENT', 'ATTENDANCE'] as const;
@@ -68,6 +68,16 @@ export interface EligibilityContext {
   batch: { status: string; start_date: string | null; end_date: string | null };
   verifications: Map<VerificationKind, VerificationState>;
 }
+
+export const TYPE_LABEL: Record<EligibilityType, string> = {
+  COMMENCEMENT: 'training commencement',
+  MID_COURSE: 'mid-course',
+  COMPLETION: 'course completion',
+  COMPLETION_CERTIFICATION: 'completion and certification',
+  ASSESSMENT: 'assessment',
+  PLACEMENT: 'placement',
+  CUSTOM: 'custom',
+};
 
 export const KIND_LABEL: Record<VerificationKind, string> = {
   COMMENCEMENT: 'Commencement',

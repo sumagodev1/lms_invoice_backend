@@ -1,7 +1,9 @@
 import { database, json, one, rows } from '../db/database';
-import { initializeFinancialWorkflow, refreshBatch } from '../domain/milestones/engine';
+import { refreshBatch } from '../domain/milestones/engine';
 import { today } from '../lib/dates';
 import { logger } from '../lib/logger';
+import { issueAutomaticInvoices, remind, sendInvoiceMails } from '../modules/automation/automation';
+import { advanceBatches } from '../modules/batches/start';
 import { syncDueConfigurations } from '../modules/integrations/sync';
 import { withJobLock } from './locks';
 
@@ -26,15 +28,10 @@ export interface JobDefinition {
 async function milestoneRefresh() {
   const db = database();
   const when = today();
-  const waiting = await rows<{ id: string }>(
-    `SELECT b.id FROM batches b WHERE b.status = 'APPROVED' AND b.deleted_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM batch_financial_snapshots s WHERE s.batch_id = b.id)`,
-  );
-  let initialized = 0;
-  for (const { id } of waiting) {
-    const r = await db.transaction((tx) => initializeFinancialWorkflow(tx, id, null));
-    if (r.initialized) initialized += 1;
-  }
+  /* The runs of these jobs, and of syncs that changed nothing, are a technical log with a row every minute: three months are kept. */
+  await db.query("DELETE FROM job_runs WHERE started_at < now() - interval '90 days'");
+  await db.query("DELETE FROM api_sync_logs WHERE started_at < now() - interval '90 days' AND created = 0 AND updated = 0 AND conflicts = 0");
+  const { annexures_filled, started, waiting } = await advanceBatches(null);
   const batches = await rows<{ id: string }>(
     `SELECT DISTINCT m.batch_id AS id FROM batch_milestones m JOIN batches b ON b.id = m.batch_id WHERE b.deleted_at IS NULL`,
   );
@@ -48,12 +45,15 @@ async function milestoneRefresh() {
       logger.error({ err, batch: id }, 'milestone refresh failed for a batch');
     }
   }
-  return { date: when, batches: batches.length, milestones_changed: changed, initialized, still_waiting: waiting.length - initialized, failed };
+  return { date: when, batches: batches.length, milestones_changed: changed, initialized: started, still_waiting: waiting, annexures_filled, failed };
 }
 
 export const JOBS: JobDefinition[] = [
   { key: 'milestone-refresh', label: 'Refresh milestone status', everyMinutes: 60, maxSeconds: 1800, run: milestoneRefresh },
   { key: 'api-sync', label: 'Third-party API synchronization (configurations that are due)', everyMinutes: 1, maxSeconds: 3600, run: syncDueConfigurations as () => Promise<Record<string, unknown>> },
+  { key: 'auto-invoice', label: 'Issue invoices automatically (Annexures with this switched on)', everyMinutes: 1, maxSeconds: 1800, run: issueAutomaticInvoices },
+  { key: 'invoice-mail', label: 'Mail the invoices that are waiting', everyMinutes: 1, maxSeconds: 1800, run: sendInvoiceMails },
+  { key: 'reminders', label: 'Reminders of what comes up, is due or overdue', everyMinutes: 60, maxSeconds: 600, run: remind },
 ];
 
 export const jobOf = (key: string) => JOBS.find((j) => j.key === key);

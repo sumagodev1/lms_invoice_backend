@@ -1,5 +1,6 @@
 import { json, one, rows, transaction, type Db } from '../../db/database';
 import { workflowOf } from '../../domain/invoicing';
+import type { AnnexureRules, AnnexureSource } from '../../domain/invoicing/rules';
 import type { MilestoneTerms } from '../../domain/milestones/types';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
@@ -30,6 +31,7 @@ interface SetRow {
   annexure_code: string;
   annexure_name: string;
   workflow: string;
+  annexure_rules: AnnexureRules;
   program_id: string | null;
   program_name: string | null;
   course_id: string | null;
@@ -48,7 +50,7 @@ interface SetRow {
   updated_at: Date;
 }
 
-const SELECT = `SELECT s.id, s.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name, t.workflow,
+const SELECT = `SELECT s.id, s.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name, t.workflow, t.rules AS annexure_rules,
     s.program_id, p.name AS program_name, s.course_id, c.name AS course_name, s.name, s.version, s.effective_from, s.effective_to,
     s.status, s.activated_at, s.notes,
     coalesce((SELECT sum(i.percentage) FROM milestone_config_items i WHERE i.set_id = s.id), 0)::numeric(7,2)::text AS total_percentage,
@@ -68,7 +70,7 @@ const SELECT = `SELECT s.id, s.annexure_type_id, t.code AS annexure_code, t.name
   LEFT JOIN courses c ON c.id = s.course_id`;
 
 /* Everything that stops a set from being activated (PRD §6.5 plus the Annexure service's own rules). */
-export function setProblems(workflow: string, items: MilestoneTerms[]): string[] {
+export function setProblems(annexure: AnnexureSource, items: MilestoneTerms[]): string[] {
   const out: string[] = [];
   if (!items.length) out.push('Add at least one milestone');
   const seqs = items.map((i) => i.sequence);
@@ -82,16 +84,19 @@ export function setProblems(workflow: string, items: MilestoneTerms[]): string[]
     if (!i.eligibility_condition?.trim()) out.push(`${i.code}: describe the eligibility condition`);
     if (i.eligibility_type === 'PLACEMENT' && !i.placement_threshold) out.push(`${i.code}: set the placement threshold`);
   }
-  out.push(...workflowOf(workflow).validateSet(items));
+  out.push(...workflowOf(annexure).validateSet(items));
   return out;
 }
 
 /* Item-level checks that the database also enforces, answered as field errors. */
 function itemErrors(items: MilestoneTerms[]) {
   const errors: { field: string; message: string }[] = [];
+  const first = Math.min(...items.map((i) => i.sequence));
   items.forEach((i, n) => {
     const f = (k: string) => `body.items.${n}.${k}`;
-    if (['PERCENT_OF_DURATION', 'DAYS_FROM_START', 'DAYS_FROM_END'].includes(i.date_method) && i.date_value === null)
+    if (i.date_method === 'DAYS_AFTER_PREVIOUS' && i.sequence === first) errors.push({ field: f('date_method'), message: 'There is no invoice before the first one' });
+    if (i.date_method === 'DAYS_AFTER_PREVIOUS' && i.date_value !== null && dec(i.date_value).lt(0)) errors.push({ field: f('date_value'), message: 'The days after the invoice before cannot be negative' });
+    if (['PERCENT_OF_DURATION', 'DAYS_FROM_START', 'DAYS_FROM_END', 'DAYS_AFTER_PREVIOUS'].includes(i.date_method) && i.date_value === null)
       errors.push({ field: f('date_value'), message: 'This date method needs a value' });
     if (i.date_method === 'PERCENT_OF_DURATION' && i.date_value !== null && !(dec(i.date_value).gt(0) && dec(i.date_value).lte(100)))
       errors.push({ field: f('date_value'), message: 'A % of the duration must be more than 0 and at most 100' });
@@ -109,7 +114,7 @@ function itemErrors(items: MilestoneTerms[]) {
 export async function getSet(id: string, db?: Db): Promise<SetRow & { problems: string[] }> {
   const s = await one<SetRow>(`${SELECT} WHERE s.id = $1`, [id], db);
   if (!s) throw AppError.notFound('Milestone configuration not found');
-  return { ...s, problems: setProblems(s.workflow, s.items) };
+  return { ...s, problems: setProblems({ workflow: s.workflow, name: s.annexure_name, rules: s.annexure_rules }, s.items) };
 }
 
 async function scope(db: Db, body: Pick<SetInput, 'annexure_type_id' | 'program_id' | 'course_id'>) {
@@ -159,6 +164,82 @@ const lockDraft = async (db: Db, id: string) => {
 
 const scopeSql = `annexure_type_id = $1 AND coalesce(program_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
   AND coalesce(course_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($3::uuid, '00000000-0000-0000-0000-000000000000'::uuid)`;
+
+export interface ScheduleItem {
+  sequence: number;
+  date_method: MilestoneTerms['date_method'];
+  date_value: string | null;
+  fixed_date: string | null;
+}
+const datesOf = ({ sequence, code, date_method, date_value, fixed_date }: MilestoneTerms) => ({ sequence, code, date_method, date_value, fixed_date });
+
+async function activateIn(tx: Db, who: By, id: string, supersede: boolean) {
+  await lockDraft(tx, id);
+  /* Locked: two versions activated at the same moment are checked against each other, and against the Annexure's rules as they are. */
+  await tx.query('SELECT 1 FROM annexure_types WHERE id = (SELECT annexure_type_id FROM milestone_config_sets WHERE id = $1) FOR UPDATE', [id]);
+  const set = await getSet(id, tx);
+  if (set.problems.length) throw AppError.validation(set.problems.map((message) => ({ message })), 'This configuration cannot be activated yet');
+  const others = await rows<{ id: string; version: number; effective_from: string; effective_to: string | null }>(
+    `SELECT id, version, effective_from, effective_to FROM milestone_config_sets WHERE ${scopeSql} AND status = 'ACTIVE' AND id <> $4 FOR UPDATE`,
+    [set.annexure_type_id, set.program_id, set.course_id, id],
+    tx,
+  );
+  const clashing = others.filter((o) => overlaps({ from: o.effective_from, to: o.effective_to }, { from: set.effective_from, to: set.effective_to }));
+  for (const o of clashing) {
+    if (!supersede || o.effective_from >= set.effective_from)
+      throw overlapError(o, set.effective_from);
+    const closeOn = dayBefore(set.effective_from);
+    await tx.query('UPDATE milestone_config_sets SET effective_to = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [o.id, closeOn, who.id]);
+    await audit(tx, who, {
+      action: 'milestone_config.superseded',
+      entity: 'milestone_config',
+      recordId: o.id,
+      before: { effective_to: o.effective_to },
+      after: { effective_to: closeOn, superseded_by: id },
+    });
+  }
+  await tx.query(
+    "UPDATE milestone_config_sets SET status = 'ACTIVE', activated_at = now(), activated_by = $2, updated_at = now(), updated_by = $2 WHERE id = $1",
+    [id, who.id],
+  );
+  await audit(tx, who, { action: 'milestone_config.activate', entity: 'milestone_config', recordId: id, before: { status: 'DRAFT' }, after: { status: 'ACTIVE' } });
+  return getSet(id, tx);
+}
+
+async function newVersionIn(tx: Db, who: By, id: string) {
+  const s = await getSet(id, tx);
+  const version = await nextVersion(tx, s.annexure_type_id, s.program_id, s.course_id);
+  const r = (await one<{ id: string }>(
+    `INSERT INTO milestone_config_sets (annexure_type_id, program_id, course_id, name, version, effective_from, effective_to, notes, created_by, updated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING id`,
+    [s.annexure_type_id, s.program_id, s.course_id, s.name, version, s.effective_from, s.effective_to, s.notes, who.id],
+    tx,
+  ))!;
+  await writeItems(tx, r.id, s.items);
+  await audit(tx, who, { action: 'milestone_config.new_version', entity: 'milestone_config', recordId: r.id, after: { copied_from: id, version } });
+  return getSet(r.id, tx);
+}
+
+/* The payment terms of an Annexure for all its courses (the newest active version) as a first draft of another Annexure. */
+export async function copyTerms(tx: Db, who: By, fromAnnexure: string, toAnnexure: string, name: string): Promise<string | null> {
+  const from = await one<{ id: string }>(
+    `SELECT id FROM milestone_config_sets WHERE annexure_type_id = $1 AND program_id IS NULL AND course_id IS NULL AND status = 'ACTIVE'
+     ORDER BY version DESC LIMIT 1`,
+    [fromAnnexure],
+    tx,
+  );
+  if (!from) return null;
+  const s = await getSet(from.id, tx);
+  const r = (await one<{ id: string }>(
+    `INSERT INTO milestone_config_sets (annexure_type_id, name, version, effective_from, notes, created_by, updated_by)
+     VALUES ($1, $2, 1, $3, $4, $5, $5) RETURNING id`,
+    [toAnnexure, `${name}: payment terms`, s.effective_from, `Copied from ${s.name}, version ${s.version}.`, who.id],
+    tx,
+  ))!;
+  await writeItems(tx, r.id, s.items);
+  await audit(tx, who, { action: 'milestone_config.create', entity: 'milestone_config', recordId: r.id, after: { copied_from: from.id, annexure_type_id: toAnnexure } });
+  return r.id;
+}
 
 export const milestoneConfigService = {
   list(q: { annexure_type_id?: string; status?: string; course_id?: string; program_id?: string }) {
@@ -210,40 +291,7 @@ export const milestoneConfigService = {
     });
   },
 
-  activate(who: By, id: string, supersede: boolean) {
-    return transaction(async (tx) => {
-      await lockDraft(tx, id);
-      const set = await getSet(id, tx);
-      if (set.problems.length) throw AppError.validation(set.problems.map((message) => ({ message })), 'This configuration cannot be activated yet');
-      /* Locked: two versions activated at the same moment are checked against each other, one after the other. */
-      await tx.query('SELECT 1 FROM annexure_types WHERE id = $1 FOR UPDATE', [set.annexure_type_id]);
-      const others = await rows<{ id: string; version: number; effective_from: string; effective_to: string | null }>(
-        `SELECT id, version, effective_from, effective_to FROM milestone_config_sets WHERE ${scopeSql} AND status = 'ACTIVE' AND id <> $4 FOR UPDATE`,
-        [set.annexure_type_id, set.program_id, set.course_id, id],
-        tx,
-      );
-      const clashing = others.filter((o) => overlaps({ from: o.effective_from, to: o.effective_to }, { from: set.effective_from, to: set.effective_to }));
-      for (const o of clashing) {
-        if (!supersede || o.effective_from >= set.effective_from)
-          throw overlapError(o, set.effective_from);
-        const closeOn = dayBefore(set.effective_from);
-        await tx.query('UPDATE milestone_config_sets SET effective_to = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [o.id, closeOn, who.id]);
-        await audit(tx, who, {
-          action: 'milestone_config.superseded',
-          entity: 'milestone_config',
-          recordId: o.id,
-          before: { effective_to: o.effective_to },
-          after: { effective_to: closeOn, superseded_by: id },
-        });
-      }
-      await tx.query(
-        "UPDATE milestone_config_sets SET status = 'ACTIVE', activated_at = now(), activated_by = $2, updated_at = now(), updated_by = $2 WHERE id = $1",
-        [id, who.id],
-      );
-      await audit(tx, who, { action: 'milestone_config.activate', entity: 'milestone_config', recordId: id, before: { status: 'DRAFT' }, after: { status: 'ACTIVE' } });
-      return getSet(id, tx);
-    });
-  },
+  activate: (who: By, id: string, supersede: boolean) => transaction((tx) => activateIn(tx, who, id, supersede)),
 
   deactivate(who: By, id: string, reason: string) {
     return transaction(async (tx) => {
@@ -256,19 +304,45 @@ export const milestoneConfigService = {
     });
   },
 
-  newVersion(who: By, id: string) {
+  newVersion: (who: By, id: string) => transaction((tx) => newVersionIn(tx, who, id)),
+
+  /*
+   * The invoice schedule of a set changed in one step: a new version with the same milestones and the new dates, in force from
+   * the given day. The version before ends the day before; one that would only have started on or after that day is replaced.
+   */
+  schedule(who: By, id: string, body: { effective_from: string; items: ScheduleItem[] }) {
     return transaction(async (tx) => {
+      /* The Annexure first, as everywhere: two changes of the same schedule come one after the other. */
+      await tx.query('SELECT 1 FROM annexure_types WHERE id = (SELECT annexure_type_id FROM milestone_config_sets WHERE id = $1) FOR UPDATE', [id]);
       const s = await getSet(id, tx);
-      const version = await nextVersion(tx, s.annexure_type_id, s.program_id, s.course_id);
-      const r = (await one<{ id: string }>(
-        `INSERT INTO milestone_config_sets (annexure_type_id, program_id, course_id, name, version, effective_from, effective_to, notes, created_by, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING id`,
-        [s.annexure_type_id, s.program_id, s.course_id, s.name, version, s.effective_from, s.effective_to, s.notes, who.id],
+      if (s.status !== 'ACTIVE') throw AppError.state('Only the schedule of an active configuration can be changed here. Change a draft on its own page.');
+      assertRange(body.effective_from, s.effective_to);
+      /* A course fee may name one version: its batches would find no milestones after this, so that is settled first. */
+      const named = await rows<{ course: string }>(
+        `SELECT c.name AS course FROM course_financial_configs f JOIN courses c ON c.id = f.course_id
+         WHERE f.milestone_config_set_id = $1 AND f.status = 'ACTIVE' ORDER BY c.name`,
+        [id],
         tx,
-      ))!;
-      await writeItems(tx, r.id, s.items);
-      await audit(tx, who, { action: 'milestone_config.new_version', entity: 'milestone_config', recordId: r.id, after: { copied_from: id, version } });
-      return getSet(r.id, tx);
+      );
+      if (named.length)
+        throw AppError.state(`The course fee of ${named.map((n) => n.course).join(', ')} names exactly this version. Activate a fee without it under Course Fees and GST first; then the schedule can be changed.`);
+      const given = new Map(body.items.map((i) => [i.sequence, i]));
+      if (given.size !== s.items.length || !s.items.every((i) => given.has(i.sequence)))
+        throw AppError.validation([{ field: 'body.items', message: 'Give the date of every milestone of this configuration, once' }]);
+      const items = s.items.map((i) => ({ ...i, ...given.get(i.sequence)! }));
+      itemErrors(items);
+      const next = await newVersionIn(tx, who, id);
+      await tx.query('UPDATE milestone_config_sets SET effective_from = $2 WHERE id = $1', [next.id, body.effective_from]);
+      await writeItems(tx, next.id, items);
+      if (s.effective_from >= body.effective_from) {
+        await tx.query("UPDATE milestone_config_sets SET status = 'INACTIVE', updated_at = now(), updated_by = $2 WHERE id = $1", [id, who.id]);
+        await audit(tx, who, {
+          action: 'milestone_config.deactivate', entity: 'milestone_config', recordId: id, reason: `Replaced by version ${next.version}`,
+          before: { status: 'ACTIVE' }, after: { status: 'INACTIVE', replaced_by: next.id },
+        });
+      }
+      await audit(tx, who, { action: 'milestone_config.schedule', entity: 'milestone_config', recordId: next.id, before: { version: s.version, items: s.items.map(datesOf) }, after: { version: next.version, effective_from: body.effective_from, items: items.map(datesOf) } });
+      return activateIn(tx, who, next.id, true);
     });
   },
 

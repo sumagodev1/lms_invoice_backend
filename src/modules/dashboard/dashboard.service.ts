@@ -102,7 +102,7 @@ const paymentStatus = (outstanding: Dec, received: string, dueDate: string, now:
 function expectedAmounts(r: Raw, terms: Terms | undefined) {
   if (!terms || r.status === 'CANCELLED' || r.status === 'NOT_ELIGIBLE' || r.invoice_quantity <= 0) return null;
   try {
-    const line = workflowOf(terms.annexure.workflow).invoiceLine({
+    const line = workflowOf(terms.annexure).invoiceLine({
       financial: terms.financial,
       milestone: r as unknown as MilestoneTerms,
       quantity: r.invoice_quantity,
@@ -390,8 +390,8 @@ export const dashboardService = {
       quantity_history: show.quantities
         ? await rows(
             `SELECT q.id, m.code AS milestone_code, q.previous_quantity, q.new_quantity, q.previous_total::text, q.new_total::text, q.exceeds_limit,
-                    q.reason, u.name AS changed_by_name, q.changed_at
-             FROM milestone_quantity_changes q JOIN batch_milestones m ON m.id = q.milestone_id JOIN users u ON u.id = q.changed_by
+                    q.reason, coalesce(u.name, 'System') AS changed_by_name, q.changed_at
+             FROM milestone_quantity_changes q JOIN batch_milestones m ON m.id = q.milestone_id LEFT JOIN users u ON u.id = q.changed_by
              WHERE q.batch_id = $1 ORDER BY q.changed_at DESC, q.id DESC`,
             [batchId],
           )

@@ -34,14 +34,18 @@ describe('every endpoint is protected by the server (BR-24, PRD §3)', () => {
   const url = (path: string) => path.replace(/:[a-z_]+/gi, ID);
   type Verb = 'get' | 'post' | 'put' | 'patch' | 'delete';
 
-  it('only signing in is public, and only a user\'s own account needs no permission', () => {
+  it('only signing in is public, and only a user\'s own account and notifications need no permission', () => {
     expect(endpoints.filter((e) => e.auth === 'public').map(name)).toEqual(['POST /auth/login']);
+    /* Each notification is given only to whom has the permission it is for (notifications.service.ts). */
     expect(endpoints.filter((e) => e.auth === 'user' && !e.can).map(name).sort()).toMatchInlineSnapshot(`
       [
         "GET /auth/me",
+        "GET /notifications",
+        "GET /notifications/unread",
         "GET /permissions",
         "GET /settings",
         "POST /auth/change-password",
+        "POST /notifications/read",
       ]
     `);
   });

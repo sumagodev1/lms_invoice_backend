@@ -15,10 +15,13 @@ import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
 import { addDays, today } from '../../lib/dates';
 import { inr } from '../../lib/format';
+import { mailConfigured } from '../../lib/mailer';
 import { dec } from '../../lib/money';
 import { readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderTaxInvoice } from '../../pdf/tax-invoice';
+import { notify } from '../automation/notifications.service';
+import { studentsFromSql } from '../batches/students';
 import { invoiceBuyer, invoiceSeller } from '../billing/billing.service';
 import { paymentsOf } from '../payments/payments.query';
 import { logoOf } from '../po/po-templates.service';
@@ -57,7 +60,8 @@ const MILESTONE = `SELECT m.id, m.batch_id, m.snapshot_id, m.sequence, m.code, m
     m.invoice_quantity, m.invoice_quantity_source, m.status, m.can_generate, m.blockers, m.not_eligible_reason
   FROM batch_milestones m`;
 
-type BatchRow = InvoiceBatch & { status: string; client_id: string | null; annexure_type_id: string };
+type BatchRow = InvoiceBatch & { status: string; client_id: string | null; annexure_type_id: string; students_from: string | null };
+
 
 /* The batch first, then the milestone (domain/locks.ts). */
 const lockMilestone = async (db: Db, id: string) => {
@@ -70,7 +74,7 @@ const lockMilestone = async (db: Db, id: string) => {
 const batchOf = (db: Db, id: string) =>
   one<BatchRow>(
     `SELECT id, name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_id,
-            annexure_type_id
+            annexure_type_id, ${studentsFromSql('batches')} AS students_from
      FROM batches WHERE id = $1`,
     [id],
     db,
@@ -87,14 +91,66 @@ const quantityLimit = (b: Pick<BatchRow, 'batch_quantity' | 'approved_quantity'>
  * What the milestone would be invoiced at, on a quantity: by the batch's Annexure service and the parties as configured now
  * (when the seller or client is not set up yet, as within one state).
  */
-async function amountsAt(db: Db, m: MilestoneRow, b: BatchRow, terms: Terms, quantity: number) {
-  const line = workflowOf(terms.annexure.workflow).invoiceLine({ financial: terms.financial, milestone: m, quantity, description: '' });
+async function amountsAt(db: Db, m: MilestoneRow, b: Pick<BatchRow, 'client_id'>, terms: Terms, quantity: number) {
   const seller = await one<{ state_code: string }>('SELECT state_code FROM company_profiles WHERE is_default AND is_active', [], db);
   const buyer = b.client_id
     ? await one<{ state_code: string }>('SELECT state_code FROM clients WHERE id = $1', [b.client_id], db)
     : await one<{ state_code: string }>('SELECT state_code FROM clients WHERE is_default AND is_active', [], db);
-  const from = seller?.state_code ?? '00';
-  return { ...taxBreakup(line.gross, terms.financial, from, buyer?.state_code ?? from), parties_configured: !!(seller && buyer) };
+  return { ...amountsFor(m, terms, quantity, seller?.state_code, buyer?.state_code), parties_configured: !!(seller && buyer) };
+}
+function amountsFor(m: MilestoneTerms, terms: Terms, quantity: number, sellerState = '00', buyerState = sellerState) {
+  const line = workflowOf(terms.annexure).invoiceLine({ financial: terms.financial, milestone: m, quantity, description: '' });
+  return taxBreakup(line.gross, terms.financial, sellerState, buyerState);
+}
+
+/* A student count that changed, with the amounts before and after (PRD §9.4). `who` null = the system. */
+async function logCount(db: Db, who: By | null, m: MilestoneRow, b: BatchRow, terms: Terms, quantity: number, reason: string) {
+  const limit = quantityLimit(b);
+  const before = await amountsAt(db, m, b, terms, m.invoice_quantity);
+  const after = await amountsAt(db, m, b, terms, quantity);
+  await db.query(
+    `INSERT INTO milestone_quantity_changes (batch_id, milestone_id, previous_quantity, new_quantity, previous_taxable, new_taxable,
+       previous_total, new_total, quantity_limit, exceeds_limit, reason, changed_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+    [b.id, m.id, m.invoice_quantity, quantity, before.taxable, after.taxable, before.total, after.total, limit, quantity > limit, reason, who?.id ?? null],
+  );
+  return { before, after };
+}
+
+/*
+ * After the number of students of a batch changed: its milestones without an invoice follow, unless a user set their count, and
+ * each count that changed is logged like one changed by hand.
+ */
+export async function refreshCounts(db: Db, who: By | null, batchId: string, reason: string) {
+  const read = () => rows<MilestoneRow>(`${MILESTONE} WHERE m.batch_id = $1 ORDER BY m.sequence`, [batchId], db);
+  const before = new Map((await read()).map((m) => [m.id, m]));
+  await refreshBatch(db, batchId);
+  const b = await batchOf(db, batchId);
+  for (const m of await read()) {
+    const old = before.get(m.id);
+    if (old && m.invoice_quantity > 0 && old.invoice_quantity !== m.invoice_quantity) await logCount(db, who, old, b, (await snapshotOf(db, m.snapshot_id)).terms, m.invoice_quantity, reason);
+  }
+}
+
+/* The same for every milestone of a page of the grid that has no invoice yet: by milestone id. */
+async function amountsOf(milestoneIds: string[]) {
+  const out = new Map<string, { taxable: string; gst: string; total: string }>();
+  if (!milestoneIds.length) return out;
+  const open = await rows<MilestoneRow & { client_state: string | null }>(
+    `${MILESTONE.replace('FROM batch_milestones m', `, coalesce(own.state_code, def.state_code) AS client_state
+       FROM batch_milestones m JOIN batches b ON b.id = m.batch_id LEFT JOIN clients own ON own.id = b.client_id
+       LEFT JOIN clients def ON def.is_default AND def.is_active AND b.client_id IS NULL`)} WHERE m.id = ANY($1::uuid[])`,
+    [milestoneIds],
+  );
+  const terms = new Map(
+    (await rows<{ id: string; terms: Terms }>('SELECT id, terms FROM batch_financial_snapshots WHERE id = ANY($1::uuid[])', [[...new Set(open.map((m) => m.snapshot_id))]])).map((s) => [s.id, s.terms]),
+  );
+  const seller = await one<{ state_code: string }>('SELECT state_code FROM company_profiles WHERE is_default AND is_active');
+  for (const m of open) {
+    const a = amountsFor(m, terms.get(m.snapshot_id)!, m.invoice_quantity, seller?.state_code, m.client_state ?? undefined);
+    out.set(m.id, { taxable: a.taxable, gst: a.gst, total: a.total });
+  }
+  return out;
 }
 
 /* The PO printed on the invoice (OPEN_QUESTIONS Q-23): the client's PO number when entered, else the batch's issued SARTHI PO. */
@@ -125,7 +181,7 @@ const INVOICE_COLUMNS = (todayParam: string) => `i.id, i.invoice_number, i.invoi
          WHEN ${receivedSql('i')} > 0 THEN 'PARTIALLY_PAID'
          ELSE 'PAYMENT_PENDING' END AS payment_status,
     i.po_reference, i.purchase_order_id, i.company_profile_id, i.client_id, cl.name AS client_name, i.replaces_invoice_id,
-    i.document_id, i.created_at, uc.name AS created_by_name, i.cancelled_at, ux.name AS cancelled_by_name, i.cancel_reason`;
+    i.document_id, i.auto_issued, i.created_at, uc.name AS created_by_name, i.cancelled_at, ux.name AS cancelled_by_name, i.cancel_reason`;
 
 const INVOICE_FROM = `FROM invoices i
   JOIN batches b ON b.id = i.batch_id
@@ -176,6 +232,10 @@ export interface InvoiceQuery {
   to?: string;
 }
 
+interface GridMilestone {
+  id: string;
+  invoice: object | null;
+}
 export interface GridQuery {
   page: number;
   limit: number;
@@ -187,7 +247,10 @@ export interface GridQuery {
 }
 
 export const invoicesService = {
-  /* ── Batch-wise invoicing grid (PRD §8) ───────────────────────────────────────────────────────────────────────────── */
+  /*
+   * The course-wise invoicing grid (PRD §8): a row per batch of a course, with its milestones as configured. A milestone without an
+   * invoice says what it would be invoiced at now, on its own student count, and who changed that count last.
+   */
   async grid(q: GridQuery) {
     const where: string[] = ["b.deleted_at IS NULL", "b.status IN ('APPROVED', 'CANCELLED')", 'EXISTS (SELECT 1 FROM batch_milestones x WHERE x.batch_id = b.id)'];
     const params: unknown[] = [];
@@ -195,7 +258,7 @@ export const invoicesService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add('(lower(b.name) LIKE ? OR lower(c.name) LIKE ? OR lower(p.name) LIKE ?)', `%${q.search.toLowerCase()}%`);
+    if (q.search) add("(lower(b.name) LIKE ? OR lower(c.name) LIKE ? OR lower(p.name) LIKE ? OR lower(coalesce(b.centre_name, '')) LIKE ?)", `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
     if (q.annexure_type_id) add('b.annexure_type_id = ?', q.annexure_type_id);
@@ -203,14 +266,30 @@ export const invoicesService = {
     const from = `FROM batches b JOIN programs p ON p.id = b.program_id JOIN courses c ON c.id = b.course_id JOIN annexure_types a ON a.id = b.annexure_type_id
       WHERE ${where.join(' AND ')}`;
     const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
+    /* What the filter adds up to, over every page. */
+    const totals = (await one<{ ready: number; invoiced: string; received: string; receivable: string; overdue: string }>(
+      `WITH shown AS (SELECT b.id ${from}),
+            issued AS (SELECT i.total_amount AS total, i.due_date, ${receivedSql('i')} AS received FROM invoices i WHERE i.status = 'ISSUED' AND i.batch_id IN (SELECT id FROM shown))
+       SELECT (SELECT count(*)::int FROM batch_milestones m WHERE m.can_generate AND m.batch_id IN (SELECT id FROM shown)) AS ready,
+              coalesce(sum(total), 0)::numeric(16,2)::text AS invoiced, coalesce(sum(received), 0)::numeric(16,2)::text AS received,
+              coalesce(sum(total - received), 0)::numeric(16,2)::text AS receivable,
+              coalesce(sum(total - received) FILTER (WHERE due_date < $${params.length + 1}::date AND total > received), 0)::numeric(16,2)::text AS overdue
+       FROM issued`,
+      [...params, today()],
+    ))!;
     params.push(q.limit, (q.page - 1) * q.limit);
-    const data = await rows<{ milestones: unknown[] }>(
+    const data = await rows<{ batch_quantity: number; approved_quantity: number | null; milestones: GridMilestone[] }>(
       `SELECT b.id, b.name, b.status, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.annexure_type_id,
               a.code AS annexure_code, a.name AS annexure_name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
+              b.centre_name,
               coalesce((SELECT json_agg(json_build_object(
                   'id', m.id, 'sequence', m.sequence, 'code', m.code, 'name', m.name, 'percentage', m.percentage::text, 'status', m.status,
                   'can_generate', m.can_generate, 'blockers', m.blockers, 'expected_date', m.expected_date,
                   'invoice_quantity', m.invoice_quantity, 'not_eligible_reason', m.not_eligible_reason,
+                  'quantity_change', (SELECT json_build_object('changes', count(*) OVER (), 'previous_quantity', q.previous_quantity,
+                                        'new_quantity', q.new_quantity, 'changed_by_name', coalesce(u.name, 'System'), 'changed_at', q.changed_at)
+                                      FROM milestone_quantity_changes q LEFT JOIN users u ON u.id = q.changed_by
+                                      WHERE q.milestone_id = m.id ORDER BY q.changed_at DESC, q.id DESC LIMIT 1),
                   'invoice', (SELECT json_build_object('id', i.id, 'invoice_number', i.invoice_number, 'invoice_date', i.invoice_date,
                                 'due_date', i.due_date, 'total_amount', i.total_amount::text,
                                 'received', (${receivedSql('i')})::numeric(14,2)::text,
@@ -220,7 +299,11 @@ export const invoicesService = {
        ${from} ORDER BY b.start_date DESC, lower(b.name), b.id LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
-    return { data, meta: { ...pageMeta(q.page, q.limit, total), max_milestones: Math.max(0, ...data.map((d) => d.milestones.length)) } };
+    const amounts = await amountsOf(data.flatMap((b) => b.milestones.filter((m) => !m.invoice).map((m) => m.id)));
+    return {
+      data: data.map((b) => ({ ...b, quantity_limit: quantityLimit(b), milestones: b.milestones.map((m) => ({ ...m, amounts: amounts.get(m.id) ?? null })) })),
+      meta: { ...pageMeta(q.page, q.limit, total), max_milestones: Math.max(0, ...data.map((d) => d.milestones.length)), totals },
+    };
   },
 
   /* ── Milestone details (PRD §8.6) ─────────────────────────────────────────────────────────────────────────────────── */
@@ -237,7 +320,7 @@ export const invoicesService = {
       dbx,
     );
     const active = invoices.find((i) => i.status === 'ISSUED') ?? null;
-    const kinds = neededKinds(workflowOf(t.annexure.workflow), m);
+    const kinds = neededKinds(workflowOf(t.annexure).rules, m);
     const approvals = await rows(
       `SELECT v.id, v.kind, v.status, v.event_date, v.submitted_at, us.name AS submitted_by_name, v.decided_at, ud.name AS decided_by_name,
               v.decision_reason, p.placement_percentage::text
@@ -259,10 +342,11 @@ export const invoicesService = {
       batch: { id: b.id, name: b.name, status: b.status, start_date: b.start_date, end_date: b.end_date, client_po_number: b.client_po_number },
       program: t.program,
       course: t.course,
-      annexure: t.annexure,
+      annexure: { id: t.annexure.id, code: t.annexure.code, name: t.annexure.name, workflow: t.annexure.workflow },
       quantities: {
         original: b.batch_quantity,
         approved: b.approved_quantity,
+        students_from: b.students_from,
         invoice: m.invoice_quantity,
         source: m.invoice_quantity_source,
         limit: quantityLimit(b),
@@ -321,17 +405,10 @@ export const invoicesService = {
       if (exceeds && !mayExceed)
         throw AppError.forbidden(`The quantity is above the approved limit of ${limit}. Exceeding it needs the permission "Exceed the approved quantity".`);
       const snap = await snapshotOf(tx, m.snapshot_id);
-      const before = await amountsAt(tx, m, b, snap.terms, m.invoice_quantity);
-      const after = await amountsAt(tx, m, b, snap.terms, quantity);
+      const { before, after } = await logCount(tx, who, m, b, snap.terms, quantity, reason);
       await tx.query(
         "UPDATE batch_milestones SET invoice_quantity = $2, invoice_quantity_source = 'MANUAL', updated_at = now(), updated_by = $3 WHERE id = $1",
         [m.id, quantity, who.id],
-      );
-      await tx.query(
-        `INSERT INTO milestone_quantity_changes (batch_id, milestone_id, previous_quantity, new_quantity, previous_taxable, new_taxable,
-           previous_total, new_total, quantity_limit, exceeds_limit, reason, changed_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-        [b.id, m.id, m.invoice_quantity, quantity, before.taxable, after.taxable, before.total, after.total, limit, exceeds, reason, who.id],
       );
       await audit(tx, who, {
         action: 'milestone.invoice_quantity',
@@ -347,7 +424,9 @@ export const invoicesService = {
   },
 
   /* ── Generate (PRD §21 step 8) ────────────────────────────────────────────────────────────────────────────────────── */
-  async generate(who: By, milestoneId: string) {
+  /* `who` null: issued by the scheduled job, for an Annexure with automatic invoices; it is then mailed to the Annexure's addresses.
+     `expectedTotal`: the total the user saw; if a quantity was changed since, nothing is issued and they are told. */
+  async generate(who: By | null, milestoneId: string, expectedTotal?: string) {
     let savedKey: string | null = null;
     try {
       return await transaction(async (tx) => {
@@ -369,6 +448,7 @@ export const invoicesService = {
         if (snap.terms.annexure.id !== b.annexure_type_id) throw AppError.state('The Annexure type of the batch differs from its financial terms. Revise the terms first.');
         const seller = await invoiceSeller(tx);
         const buyer = await invoiceBuyer(tx, b.client_id);
+        const annexure = (await one<{ name: string; invoice_description: string; auto_invoice: boolean; invoice_mail_to: string[] }>('SELECT name, invoice_description, auto_invoice, invoice_mail_to FROM annexure_types WHERE id = $1', [b.annexure_type_id], tx))!;
         const settings = await getSettings(tx);
         const date = today();
         const dueDate = addDays(date, m.payment_terms_days ?? settings.payment_terms_days);
@@ -377,6 +457,8 @@ export const invoicesService = {
           [m.id],
           tx,
         );
+        /* The job looked at these before the lock: a switch turned off or a cancellation in between counts. */
+        if (!who && (!annexure.auto_invoice || replaced)) throw AppError.duplicate('This milestone is not issued automatically.');
         const number = await nextNumber(tx, 'INVOICE', settings.invoice_number_format, date, async (n) => !!(await one('SELECT 1 FROM invoices WHERE invoice_number = $1', [n], tx)));
         if (number.length > INVOICE_NUMBER_MAX)
           throw AppError.state(`The next invoice number, ${number}, is longer than the ${INVOICE_NUMBER_MAX} characters GST allows. Shorten the invoice number format in the settings.`);
@@ -385,6 +467,7 @@ export const invoicesService = {
           date,
           dueDate,
           terms: snap.terms,
+          descriptionFormat: annexure.invoice_description,
           snapshotRevision: snap.revision,
           batch: b,
           milestone: m,
@@ -396,6 +479,8 @@ export const invoicesService = {
           footer: settings.invoice_footer,
           replaces: replaced,
         });
+        if (expectedTotal !== undefined && !dec(expectedTotal).equals(content.tax.total))
+          throw AppError.state(`The invoice is now ₹${inr(content.tax.total)} for ${content.line.quantity} students, not ₹${inr(expectedTotal)}. Nothing was issued: check it and generate it again.`);
         const pdf = await renderTaxInvoice(content, { logo: await logoOf(tx, seller.logo_document_id) });
         const saved = await saveFile('invoices', 'pdf', pdf);
         savedKey = saved.key;
@@ -403,7 +488,7 @@ export const invoicesService = {
         const doc = (await one<{ id: string }>(
           `INSERT INTO documents (owner_type, owner_id, kind, file_name, mime_type, size_bytes, sha256, storage_key, uploaded_by)
            VALUES ('INVOICE', $1, 'INVOICE_PDF', $2, $3, $4, $5, $6, $7) RETURNING id`,
-          [id, `${number.replace(/[^A-Za-z0-9._-]+/g, '-')}.pdf`, PDF_MIME, saved.size, saved.sha256, saved.key, who.id],
+          [id, `${number.replace(/[^A-Za-z0-9._-]+/g, '-')}.pdf`, PDF_MIME, saved.size, saved.sha256, saved.key, who?.id ?? null],
           tx,
         ))!;
         const t = content.tax;
@@ -411,14 +496,14 @@ export const invoicesService = {
           `INSERT INTO invoices (id, invoice_number, invoice_date, due_date, batch_id, milestone_id, snapshot_id, annexure_type_id, workflow,
              company_profile_id, client_id, purchase_order_id, po_reference, milestone_code, milestone_name, percentage, quantity, unit_price,
              tax_treatment, supply_type, taxable_amount, cgst_rate, cgst_amount, sgst_rate, sgst_amount, igst_rate, igst_amount, gst_amount,
-             total_amount, content, document_id, replaces_invoice_id, created_by)
+             total_amount, content, document_id, replaces_invoice_id, created_by, auto_issued)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,
-             $27, $28, $29, $30::jsonb, $31, $32, $33)`,
+             $27, $28, $29, $30::jsonb, $31, $32, $33, $34)`,
           [
             id, number, date, dueDate, b.id, m.id, m.snapshot_id, snap.terms.annexure.id, snap.terms.annexure.workflow, seller.id, buyer.id,
             content.po?.purchase_order_id ?? null, content.po?.number ?? null, m.code, m.name, m.percentage, content.line.quantity,
             content.line.unit_price, snap.terms.financial.tax_treatment, t.supply_type, t.taxable, t.cgst_rate, t.cgst, t.sgst_rate, t.sgst,
-            t.igst_rate, t.igst, t.gst, t.total, json(content), doc.id, replaced?.id ?? null, who.id,
+            t.igst_rate, t.igst, t.gst, t.total, json(content), doc.id, replaced?.id ?? null, who?.id ?? null, !who,
           ],
         );
         await audit(tx, who, {
@@ -428,9 +513,22 @@ export const invoicesService = {
           after: {
             invoice_number: number, invoice_date: date, batch_id: b.id, milestone: m.code, workflow: snap.terms.annexure.workflow,
             quantity: content.line.quantity, taxable: t.taxable, gst: t.gst, total: t.total, replaces: replaced?.invoice_number ?? null,
-            sha256: saved.sha256,
+            sha256: saved.sha256, ...(who ? {} : { automatic: true }),
           },
         });
+        if (!who) {
+          const to = annexure.invoice_mail_to;
+          if (to.length) await queueMail(tx, null, id, to);
+          await notify(tx, {
+            kind: 'INVOICE_ISSUED',
+            key: `issued:${id}`,
+            title: `Invoice ${number} was issued automatically`,
+            body: `${b.name}, ${m.code} ${m.name}: ₹${inr(t.total)}. ${to.length ? `It goes by mail to ${to.join(', ')}.` : `No mail address is set for ${annexure.name}, so it is not mailed.`}`,
+            batchId: b.id,
+            milestoneId: m.id,
+            invoiceId: id,
+          });
+        }
         await refreshBatch(tx, b.id);
         return getInvoice(id, tx);
       });
@@ -493,7 +591,26 @@ export const invoicesService = {
     return { data, meta: { ...pageMeta(q.page, q.limit, totals.n), totals: { total: totals.total, received: totals.received, outstanding: totals.outstanding } } };
   },
 
-  get: (id: string) => getInvoice(id),
+  get: async (id: string) => ({ ...(await getInvoice(id)), mails: await mailsOf(id) }),
+
+  /* Mails an issued invoice to the addresses configured for its Annexure (again, or for the first time). */
+  mail(who: By, id: string) {
+    return transaction(async (tx) => {
+      const inv = await one<{ status: string; invoice_number: string; name: string; invoice_mail_to: string[] }>(
+        `SELECT i.status, i.invoice_number, a.name, a.invoice_mail_to FROM invoices i JOIN annexure_types a ON a.id = i.annexure_type_id WHERE i.id = $1 FOR UPDATE OF i`,
+        [id],
+        tx,
+      );
+      if (!inv) throw AppError.notFound('Invoice not found');
+      if (inv.status !== 'ISSUED') throw AppError.state('A cancelled invoice is not mailed.');
+      if (!mailConfigured()) throw AppError.state('No mail server is set up on the server yet (SMTP_HOST and SMTP_FROM).');
+      if (!inv.invoice_mail_to.length) throw AppError.state(`No mail address is set for ${inv.name}. Enter it on the page of the Annexure.`);
+      if (await one("SELECT 1 FROM invoice_mails WHERE invoice_id = $1 AND status IN ('PENDING', 'SENDING')", [id], tx)) throw AppError.state('This invoice is already waiting to be mailed.');
+      await queueMail(tx, who, id, inv.invoice_mail_to);
+      await audit(tx, who, { action: 'invoice.mail', entity: 'invoice', recordId: id, after: { to: inv.invoice_mail_to } });
+      return { to: inv.invoice_mail_to };
+    });
+  },
 
   async download(id: string) {
     const inv = await getInvoice(id);
@@ -517,11 +634,21 @@ export const invoicesService = {
   },
 };
 
+const queueMail = (tx: Db, who: By | null, invoiceId: string, to: string[]) =>
+  tx.query('INSERT INTO invoice_mails (invoice_id, automatic, recipients, created_by) VALUES ($1, $2, $3::jsonb, $4)', [invoiceId, !who, json(to), who?.id ?? null]);
+
+const mailsOf = (invoiceId: string) =>
+  rows(
+    `SELECT x.id, x.automatic, x.recipients, x.status, x.attempts, x.last_error, x.sent_at, x.created_at, u.name AS created_by_name
+     FROM invoice_mails x LEFT JOIN users u ON u.id = x.created_by WHERE x.invoice_id = $1 ORDER BY x.created_at DESC`,
+    [invoiceId],
+  );
+
 async function quantityHistory(db: Db, milestoneId: string) {
   return rows(
     `SELECT q.id, q.previous_quantity, q.new_quantity, q.previous_taxable::text, q.new_taxable::text, q.previous_total::text, q.new_total::text,
-            q.quantity_limit, q.exceeds_limit, q.reason, u.name AS changed_by_name, q.changed_at
-     FROM milestone_quantity_changes q JOIN users u ON u.id = q.changed_by WHERE q.milestone_id = $1 ORDER BY q.changed_at DESC, q.id DESC`,
+            q.quantity_limit, q.exceeds_limit, q.reason, coalesce(u.name, 'System') AS changed_by_name, q.changed_at
+     FROM milestone_quantity_changes q LEFT JOIN users u ON u.id = q.changed_by WHERE q.milestone_id = $1 ORDER BY q.changed_at DESC, q.id DESC`,
     [milestoneId],
     db,
   );

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { one } from '../src/db/database';
 import { financialYear, formatProblem, numberScope, renderNumber } from '../src/domain/numbering';
 import { setToday } from '../src/lib/dates';
-import { amountInWords, inr } from '../src/lib/format';
+import { amountInWords, inr, invoiceAmountInWords } from '../src/lib/format';
 import { approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, type TestContext } from './helpers/app';
 
 let t: TestContext;
@@ -67,6 +67,7 @@ describe('numbers and amounts', () => {
     expect(amountInWords('168000.00')).toBe('Rupees One Lakh Sixty Eight Thousand Only');
     expect(amountInWords('354000')).toBe('Rupees Three Lakh Fifty Four Thousand Only');
     expect(amountInWords('10000000.50')).toBe('Rupees One Crore and Fifty Paise Only');
+    expect(invoiceAmountInWords('108363.33')).toBe('One Lakh Eight Thousand Three Hundred Sixty Three Rupees and Thirty Three Paise Only');
     expect(amountInWords('1999.99')).toBe('Rupees One Thousand Nine Hundred Ninety Nine and Ninety Nine Paise Only');
   });
 });

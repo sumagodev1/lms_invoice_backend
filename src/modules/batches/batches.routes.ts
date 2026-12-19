@@ -3,6 +3,7 @@ import { Api, by } from '../../http/api';
 import { created, ok } from '../../http/respond';
 import { hasChange, idParams, isoDate, NO_CHANGE, optionalText, paging, positiveInt, queryFlag, reason, text, uuid } from '../../http/schemas';
 import { batchMilestonesService } from './batch-milestones.service';
+import { followUp } from './start';
 import { batchesService, conflictsService } from './batches.service';
 
 /* Batch management (PRD §4), a batch's milestones (§19) and the review of API differences (§4.6). */
@@ -67,7 +68,8 @@ batchesApi.post(
     can: 'batches.create',
     summary: 'Creates a batch by hand (manual fallback when the API is not available); it starts as a draft',
     status: 201,
-    body: z.object(fields).strict(),
+    /* Without an Annexure the batch takes the one configured for its course. */
+    body: z.object({ ...fields, annexure_type_id: uuid.optional() }).strict(),
   },
   async (c) => created(c.res, await batchesService.create(by(c), c.body), 'Batch saved as draft'),
 );
@@ -102,7 +104,10 @@ batchesApi.patch(
   },
   async (c) => {
     const { reason: why, ...body } = c.body;
-    ok(c.res, await batchesService.update(by(c), c.params.id, body, why), 'Batch updated');
+    const b = await batchesService.update(by(c), c.params.id, body, why);
+    /* One that has started elsewhere and now misses nothing goes on at once. */
+    const more = b.status === 'DRAFT' ? await followUp(by(c)) : '';
+    ok(c.res, more ? await batchesService.get(c.params.id) : b, more ? `Batch updated.${more}` : 'Batch updated');
   },
 );
 

@@ -116,6 +116,9 @@ describe('the end-to-end workflow (PRD §21)', () => {
     await pay(100000);
     expect((await t.as('payment').get(`/invoices/${inv.id}`)).body.data).toMatchObject({ received: '165200.00', outstanding: '0.00', payment_status: 'PAID' });
     expect((await milestonesOf(t, batchId))[0]!.status).toBe('PAID');
+    const grid = (await t.as('user').get('/invoicing/batches')).body;
+    expect(grid.meta.totals).toEqual({ ready: 0, invoiced: '165200.00', received: '165200.00', receivable: '0.00', overdue: '0.00' });
+    expect(grid.data[0].milestones[0]).toMatchObject({ amounts: null, quantity_change: { previous_quantity: 30, new_quantity: 28 }, invoice: { received: '165200.00', outstanding: '0.00' } });
   });
 
   it('6–8 again: M2 on completion and certification; M3 only once 75% are placed', async () => {

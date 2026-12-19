@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { Api, by } from '../../http/api';
 import { created, ok } from '../../http/respond';
 import { amount, flag, idParams, isoDate, optionalText, percent, reason, uuid } from '../../http/schemas';
+import { followUp } from '../batches/start';
 import { financialConfigService } from './financial.service';
 
 /* Course financial configuration (PRD §5.2). */
@@ -75,7 +76,11 @@ financialConfigApi.post(
     notFound: 'Financial configuration not found',
     body: z.object({ supersede: flag('supersede').optional() }).strict(),
   },
-  async (c) => ok(c.res, await financialConfigService.activate(by(c), c.params.id, c.body.supersede ?? false), 'Configuration activated'),
+  async (c) => {
+    const config = await financialConfigService.activate(by(c), c.params.id, c.body.supersede ?? false);
+    const more = await followUp(by(c));
+    ok(c.res, config, more ? `Configuration activated.${more}` : 'Configuration activated');
+  },
 );
 
 financialConfigApi.post(

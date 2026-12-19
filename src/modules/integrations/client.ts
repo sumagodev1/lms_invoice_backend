@@ -19,6 +19,8 @@ export interface ApiConfigRow {
   field_mapping: FieldMapping;
   date_format: string;
   timeout_ms: number;
+  /* Programs and courses that are new are added; a batch that has started there goes on here by itself (batches/start.ts). */
+  auto_start: boolean;
 }
 
 /* The SARTHI fields a record can feed, each with the dot path of the answer field (set on the API Configuration screen). */
@@ -36,6 +38,12 @@ export const MAPPABLE = [
   'start_date',
   'end_date',
   'annexure_code',
+  'batch_code',
+  'centre_code',
+  'centre_name',
+  'district_name',
+  'started_at',
+  'ended_at',
 ] as const;
 export type Mappable = (typeof MAPPABLE)[number];
 export type FieldMapping = Partial<Record<Mappable, string>>;

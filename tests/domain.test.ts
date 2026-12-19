@@ -88,35 +88,38 @@ const ctx = (list: Partial<VerificationState>[], today = '2027-07-01'): Eligibil
   ),
 });
 
+const a1 = annexure1();
+const a2 = annexure2();
+
 describe('Annexure 1 and Annexure 2 rules stay apart', () => {
   it('Annexure 1 completion needs both completion and certification', () => {
     const m2 = item({ eligibility_type: 'COMPLETION_CERTIFICATION' });
-    expect(annexure1.conditionBlockers(m2, ctx([{ kind: 'COMPLETION' }]))).toEqual(['Certification verification has not been submitted']);
-    expect(annexure1.conditionBlockers(m2, ctx([{ kind: 'COMPLETION' }, { kind: 'CERTIFICATION' }]))).toEqual([]);
+    expect(a1.conditionBlockers(m2, ctx([{ kind: 'COMPLETION' }]))).toEqual(['Certification verification has not been submitted']);
+    expect(a1.conditionBlockers(m2, ctx([{ kind: 'COMPLETION' }, { kind: 'CERTIFICATION' }]))).toEqual([]);
   });
   it('Annexure 2 completion needs completion only, and has no certification type', () => {
-    expect(annexure2.conditionBlockers(item({ eligibility_type: 'COMPLETION' }), ctx([{ kind: 'COMPLETION' }]))).toEqual([]);
-    expect(annexure2.validateSet([item({ eligibility_type: 'COMPLETION_CERTIFICATION', percentage: '100.00' })]).join()).toMatch(/not used by Annexure 2/);
+    expect(a2.conditionBlockers(item({ eligibility_type: 'COMPLETION' }), ctx([{ kind: 'COMPLETION' }]))).toEqual([]);
+    expect(a2.validateSet([item({ eligibility_type: 'COMPLETION_CERTIFICATION', percentage: '100.00' })]).join()).toMatch(/not used by Annexure 2/);
   });
   it('Annexure 1 starts with commencement; Annexure 2 has no commencement type', () => {
-    expect(annexure1.validateSet([item({ eligibility_type: 'PLACEMENT', placement_threshold: '75' })]).join()).toMatch(/starts with the training commencement/);
-    expect(annexure2.validateSet([item({ eligibility_type: 'COMMENCEMENT' })]).join()).toMatch(/not used by Annexure 2/);
+    expect(a1.validateSet([item({ eligibility_type: 'PLACEMENT', placement_threshold: '75' })]).join()).toMatch(/starts with the training commencement/);
+    expect(a2.validateSet([item({ eligibility_type: 'COMMENCEMENT' })]).join()).toMatch(/not used by Annexure 2/);
   });
   it('placement below the threshold blocks; at the threshold it does not', () => {
     const m4 = item({ eligibility_type: 'PLACEMENT', placement_threshold: '75.00' });
-    expect(annexure2.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '74.99' }]))).toEqual(['Placement 74.99% is below the required 75.00%']);
-    expect(annexure2.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '75.00' }]))).toEqual([]);
-    expect(annexure1.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '74.00' }]))).toHaveLength(1);
+    expect(a2.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '74.99' }]))).toEqual(['Placement 74.99% is below the required 75.00%']);
+    expect(a2.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '75.00' }]))).toEqual([]);
+    expect(a1.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '74.00' }]))).toHaveLength(1);
   });
   it('a verification waiting for approval blocks when the milestone needs approval', () => {
     const m1 = item({ eligibility_type: 'COMMENCEMENT' });
-    expect(annexure1.conditionBlockers(m1, ctx([{ kind: 'COMMENCEMENT', status: 'SUBMITTED' }]))).toEqual(['Commencement verification is waiting for approval']);
-    expect(annexure1.conditionBlockers({ ...m1, requires_approval: false }, ctx([{ kind: 'COMMENCEMENT', status: 'SUBMITTED' }]))).toEqual([]);
+    expect(a1.conditionBlockers(m1, ctx([{ kind: 'COMMENCEMENT', status: 'SUBMITTED' }]))).toEqual(['Commencement verification is waiting for approval']);
+    expect(a1.conditionBlockers({ ...m1, requires_approval: false }, ctx([{ kind: 'COMMENCEMENT', status: 'SUBMITTED' }]))).toEqual([]);
   });
   it('a required document must be attached', () => {
     const m4 = item({ eligibility_type: 'PLACEMENT', placement_threshold: '75', required_documents: [{ code: 'PLACEMENT_EVIDENCE', label: 'Placement evidence' }] });
-    expect(annexure1.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '80.00' }]))).toEqual(['Document missing: Placement evidence']);
-    expect(annexure1.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '80.00', documents: ['PLACEMENT_EVIDENCE'] }]))).toEqual([]);
+    expect(a1.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '80.00' }]))).toEqual(['Document missing: Placement evidence']);
+    expect(a1.conditionBlockers(m4, ctx([{ kind: 'PLACEMENT', placement_percentage: '80.00', documents: ['PLACEMENT_EVIDENCE'] }]))).toEqual([]);
   });
 });
 

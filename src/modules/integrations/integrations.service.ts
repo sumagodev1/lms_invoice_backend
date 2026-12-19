@@ -25,11 +25,12 @@ export interface ApiConfigInput {
   date_format: 'YYYY-MM-DD' | 'DD-MM-YYYY' | 'DD/MM/YYYY' | 'MM/DD/YYYY';
   sync_frequency_minutes?: number | null;
   timeout_ms: number;
+  auto_start: boolean;
   is_enabled: boolean;
 }
 
 const PUBLIC = `id, name, base_url, endpoint, http_method, auth_type, auth_header_name, (credentials_encrypted IS NOT NULL) AS has_credentials,
-  request_params, records_path, field_mapping, date_format, sync_frequency_minutes, timeout_ms, is_enabled, last_status, last_checked_at,
+  request_params, records_path, field_mapping, date_format, sync_frequency_minutes, timeout_ms, auto_start, is_enabled, last_status, last_checked_at,
   last_error, last_synced_at, created_at, updated_at`;
 
 const unique = <T>(work: () => Promise<T>) =>
@@ -69,12 +70,12 @@ export const integrationsService = {
         if (errors.length) throw AppError.validation(errors);
         const r = (await one<{ id: string }>(
           `INSERT INTO api_configurations (name, base_url, endpoint, http_method, auth_type, auth_header_name, credentials_encrypted, request_params,
-             records_path, field_mapping, date_format, sync_frequency_minutes, timeout_ms, is_enabled, created_by, updated_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::jsonb, $11, $12, $13, $14, $15, $15) RETURNING id`,
+             records_path, field_mapping, date_format, sync_frequency_minutes, timeout_ms, is_enabled, created_by, updated_by, auto_start)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::jsonb, $11, $12, $13, $14, $15, $15, $16) RETURNING id`,
           [
             body.name, body.base_url, body.endpoint, body.http_method, body.auth_type, body.auth_header_name ?? null,
             body.auth_type === 'NONE' || !body.credentials ? null : encrypt(JSON.stringify(body.credentials)), json(body.request_params),
-            body.records_path, json(body.field_mapping), body.date_format, body.sync_frequency_minutes ?? null, body.timeout_ms, body.is_enabled, who.id,
+            body.records_path, json(body.field_mapping), body.date_format, body.sync_frequency_minutes ?? null, body.timeout_ms, body.is_enabled, who.id, body.auto_start,
           ],
           tx,
         ))!;
@@ -106,12 +107,12 @@ export const integrationsService = {
         await tx.query(
           `UPDATE api_configurations SET name = $2, base_url = $3, endpoint = $4, http_method = $5, auth_type = $6, auth_header_name = $7,
              credentials_encrypted = $8, request_params = $9::jsonb, records_path = $10, field_mapping = $11::jsonb, date_format = $12,
-             sync_frequency_minutes = $13, timeout_ms = $14, is_enabled = $15, updated_at = now(), updated_by = $16
+             sync_frequency_minutes = $13, timeout_ms = $14, is_enabled = $15, auto_start = $17, updated_at = now(), updated_by = $16
            WHERE id = $1`,
           [
             id, body.name, body.base_url, body.endpoint, body.http_method, body.auth_type, body.auth_header_name ?? null, sealed,
             json(body.request_params), body.records_path, json(body.field_mapping), body.date_format, body.sync_frequency_minutes ?? null,
-            body.timeout_ms, body.is_enabled, who.id,
+            body.timeout_ms, body.is_enabled, who.id, body.auto_start,
           ],
         );
         const after = (await one<Record<string, unknown>>(`SELECT ${PUBLIC} FROM api_configurations WHERE id = $1`, [id], tx))!;

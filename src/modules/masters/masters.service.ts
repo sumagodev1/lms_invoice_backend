@@ -44,6 +44,8 @@ export interface CourseRow {
   is_active: boolean;
   batches: number;
   financial_configs: number;
+  /* The Annexures this course has active fees for: one of them is the Annexure of its batches. */
+  annexures: { id: string; name: string }[];
   created_at: Date;
   updated_at: Date;
 }
@@ -52,6 +54,8 @@ const COURSE_SELECT = `SELECT c.id, c.program_id, p.name AS program_name, c.name
     c.duration_unit, c.sac_code, c.source, c.external_id, c.is_active,
     (SELECT count(*) FROM batches b WHERE b.course_id = c.id AND b.deleted_at IS NULL)::int AS batches,
     (SELECT count(*) FROM course_financial_configs f WHERE f.course_id = c.id)::int AS financial_configs,
+    coalesce((SELECT jsonb_agg(DISTINCT jsonb_build_object('id', a.id, 'name', a.name)) FROM course_financial_configs f
+       JOIN annexure_types a ON a.id = f.annexure_type_id WHERE f.course_id = c.id AND f.status = 'ACTIVE'), '[]') AS annexures,
     c.created_at, c.updated_at
   FROM courses c JOIN programs p ON p.id = c.program_id WHERE c.deleted_at IS NULL`;
 

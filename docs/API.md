@@ -52,7 +52,8 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | Method | Path | Permission | What it does |
 |---|---|---|---|
 | GET | `/annexure-types` | `annexure_config.view` or `batches.view` or `financial_config.view` or `milestone_config.view` | The Annexure types |
-| PATCH | `/annexure-types/:id` | `annexure_config.configure` | Renames an Annexure type, changes its description, switches it on or off |
+| POST | `/annexure-types` | `annexure_config.configure` | Adds an Annexure: empty, or like another one, whose rules, wording and payment terms (as a draft) it then starts with |
+| PATCH | `/annexure-types/:id` | `annexure_config.configure` | Changes an Annexure type: name, description, status, the rules on its milestones, the wording on the invoice, automatic invoices with their mail addresses, reminders |
 
 ## Configuration: milestones
 
@@ -63,6 +64,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/milestone-configs` | `milestone_config.configure` | Creates a draft milestone configuration (next version of its scope) |
 | PUT | `/milestone-configs/:id` | `milestone_config.configure` | Replaces a draft (fields and milestones) |
 | POST | `/milestone-configs/:id/activate` | `milestone_config.activate` | Activates a draft (totals 100%, Annexure rules); supersede ends an older overlapping version the day before |
+| POST | `/milestone-configs/:id/schedule` | `milestone_config.activate` | Changes when each invoice is expected (also: days after the invoice before), as a new version in force from a day. Needs milestone_config.configure too |
 | POST | `/milestone-configs/:id/deactivate` | `milestone_config.activate` | Deactivates an active configuration (existing batches keep their terms) |
 | POST | `/milestone-configs/:id/new-version` | `milestone_config.configure` | Copies a configuration into a new draft version |
 | DELETE | `/milestone-configs/:id` | `milestone_config.configure` | Deletes a draft |
@@ -147,7 +149,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 
 | Method | Path | Permission | What it does |
 |---|---|---|---|
-| GET | `/invoicing/batches` | `invoices.view` | The batch-wise invoicing grid: approved batches with their milestones (from configuration), status and invoice |
+| GET | `/invoicing/batches` | `invoices.view` | The invoicing grid: course, dates and milestones (from configuration) of each batch, with what each would be invoiced at, its invoice, and who last changed its student count |
 | GET | `/batch-milestones/:id/details` | `invoices.view` | Milestone details: quantities, fee, amounts, invoice, payments, eligibility, approval and quantity history |
 | PATCH | `/batch-milestones/:id/invoice-quantity` | `invoices.update_quantity` | Changes a milestone's invoice quantity with a reason (before its invoice is issued); amounts and GST are recalculated |
 | GET | `/batch-milestones/:id/quantity-preview` | `invoices.update_quantity` | What the milestone would be invoiced at on another quantity: taxable amount, GST and total. Saves nothing |
@@ -155,6 +157,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again |
 | GET | `/invoices` | `invoices.view` | Invoices (invoice history), newest first, with what was received and the totals of the filter |
 | GET | `/invoices/:id` | `invoices.view` | One invoice with everything it prints |
+| POST | `/invoices/:id/mail` | `invoices.generate` | Mails an issued invoice with its PDF to the addresses configured for its Annexure (within a minute) |
 | GET | `/invoices/:id/download` | `invoices.download` | The Tax Invoice PDF exactly as it was issued |
 | POST | `/invoices/:id/cancel` | `invoices.cancel` | Cancels an invoice with a reason (kept with its number and PDF); the milestone can then be invoiced again (a replacement) |
 | GET | `/invoices/:id/history` | `invoices.view_history` | What happened to an invoice: issue, cancellation, payments, quantity changes |
@@ -236,6 +239,22 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 |---|---|---|---|
 | GET | `/settings` | Any signed-in user | The settings (open-question defaults) |
 | PATCH | `/settings` | `settings.configure` | Changes settings |
+
+## Notifications
+
+| Method | Path | Permission | What it does |
+|---|---|---|---|
+| GET | `/notifications` | Any signed-in user | The notifications and reminders the signed-in user may see, newest first |
+| GET | `/notifications/unread` | Any signed-in user | How many notifications the signed-in user has not read |
+| POST | `/notifications/read` | Any signed-in user | Marks notifications as read by the signed-in user: those given, or all |
+
+## Lobby
+
+| Method | Path | Permission | What it does |
+|---|---|---|---|
+| GET | `/lobby` | `batches.view` | The batches waiting for their configuration, with what each still needs |
+| GET | `/lobby/count` | `batches.view` | How many batches wait in the lobby |
+| POST | `/lobby/:id/course` | `batches.edit` | Says which course the batch is of, for all batches of that course of the other system: an existing one, or a new one (which needs masters.create) |
 
 ## Scheduled jobs
 

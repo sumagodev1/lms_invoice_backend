@@ -32,8 +32,9 @@ const body = z
     records_path: z.union([z.literal(''), dotPath]).default(''),
     field_mapping: z.record(z.enum(MAPPABLE), dotPath).default({}),
     date_format: z.enum(['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY', 'MM/DD/YYYY']).default('YYYY-MM-DD'),
-    sync_frequency_minutes: z.number().int().min(5, 'At least every 5 minutes').max(10080).nullable().optional(),
+    sync_frequency_minutes: z.number().int().min(1, 'At most once a minute').max(10080).nullable().optional(),
     timeout_ms: z.number().int().min(1000).max(120000).default(15000),
+    auto_start: flag('auto_start').default(false),
     is_enabled: flag('is_enabled').default(false),
   })
   .strict()
@@ -42,6 +43,8 @@ const body = z
       ctx.addIssue({ code: 'custom', path: ['auth_header_name'], message: 'Enter the header that carries the API key' });
     if (v.is_enabled && !v.field_mapping.external_id)
       ctx.addIssue({ code: 'custom', path: ['field_mapping', 'external_id'], message: 'Map the third-party id before switching the sync on' });
+    if (v.auto_start && !v.field_mapping.started_at)
+      ctx.addIssue({ code: 'custom', path: ['field_mapping', 'started_at'], message: 'Map the moment a batch started: only started batches go on by themselves' });
   });
 
 integrationsApi.get(

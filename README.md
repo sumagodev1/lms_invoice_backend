@@ -48,6 +48,8 @@ files, and a reverse proxy that adds HTTPS.
    Health check: `GET /api/v1/health` (the process only; it does not query the database).
 6. On screen or through the API, before the first PO or invoice: company profile, client, course rates, PO template, number formats,
    users. Nothing is pre-filled with sample data.
+7. For automatic invoices: the `SMTP_…` settings in `.env` (without them mails wait), then the switch and the mail IDs on the page of
+   each Annexure. For courses started in IPP: a connection under Batch API, "Fill in the IPP settings".
 
 **Update:** back up, `npm ci`, `npm run build`, `npm run db:migrate:prod`, restart. Migrations only go forward and an applied one is
 never edited (its checksum is verified). To go back after a migration has run, restore the backup.
@@ -58,5 +60,6 @@ made again: a database without its files has invoices that cannot be downloaded.
 **More than one process:** each needs the same `STORAGE_DIR` (a shared disk). The scheduled jobs lock themselves, so one run happens
 at a time. Rate limits are counted per process.
 
-**Scheduled jobs:** milestone status every 60 minutes and API sync when a configuration is due. Both can run again at any time;
-neither issues an invoice. Runs are listed at `GET /jobs/runs`. `job_runs` gains about 1,500 rows a day; old rows may be deleted.
+**Scheduled jobs:** milestone status and reminders every 60 minutes, API sync when a configuration is due (it can also start the
+batches another system has started), and every minute the automatic invoices and their mail. Invoices are issued only for an Annexure
+whose switch is on; it is off at first. All can run again at any time: an invoice is never issued twice. Runs are listed at `GET /jobs/runs`. `job_runs` gains about 1,500 rows a day; old rows may be deleted.

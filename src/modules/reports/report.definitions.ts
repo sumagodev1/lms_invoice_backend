@@ -431,14 +431,14 @@ const DEFINITIONS: ReportDefinition[] = [
           `SELECT ${localTime('q.changed_at')} AS changed_at, p.name AS program_name, c.name AS course_name, b.name AS batch_name, a.name AS annexure_name,
                   m.code || ' – ' || m.name AS milestone, q.previous_quantity, q.new_quantity, q.previous_total::text, q.new_total::text,
                   (q.new_total - q.previous_total)::text AS difference, CASE WHEN q.exceeds_limit THEN 'Yes' ELSE 'No' END AS above_limit,
-                  q.reason, u.name AS changed_by
+                  q.reason, coalesce(u.name, 'System') AS changed_by
            FROM milestone_quantity_changes q
            JOIN batch_milestones m ON m.id = q.milestone_id
            JOIN batches b ON b.id = q.batch_id
            JOIN programs p ON p.id = b.program_id
            JOIN courses c ON c.id = b.course_id
            JOIN annexure_types a ON a.id = b.annexure_type_id
-           JOIN users u ON u.id = q.changed_by
+           LEFT JOIN users u ON u.id = q.changed_by
            ${w.sql} ORDER BY q.changed_at DESC, q.id DESC`,
           w.params,
         ),

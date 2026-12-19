@@ -12,12 +12,15 @@ import type { DateMethod } from './types';
  *   END_DATE              end
  *   DAYS_FROM_END         end + value
  *   FIXED_DATE            the fixed date
+ *   DAYS_AFTER_PREVIOUS   the invoice before it + value: from its invoice date, or from its own expected date until it is issued
  *
  * null when a date it needs is missing.
  */
 export function expectedDate(
   m: { date_method: DateMethod; date_value: string | null; fixed_date: string | null },
   batch: { start_date: string | null; end_date: string | null },
+  /* The date of the milestone before it. */
+  previous: string | null = null,
 ): string | null {
   const { start_date: start, end_date: end } = batch;
   const value = m.date_value === null ? null : new Decimal(m.date_value);
@@ -32,6 +35,8 @@ export function expectedDate(
       return start && value ? addDays(start, value.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()) : null;
     case 'DAYS_FROM_END':
       return end && value ? addDays(end, value.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()) : null;
+    case 'DAYS_AFTER_PREVIOUS':
+      return previous && value ? addDays(previous, value.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()) : null;
     case 'PERCENT_OF_DURATION': {
       if (!start || !end || !value) return null;
       const days = new Decimal(daysBetween(start, end)).times(value).dividedBy(100).toDecimalPlaces(0, Decimal.ROUND_HALF_UP);

@@ -6,6 +6,7 @@ import { displayDate } from '../../lib/format';
 import { receivedSql } from '../../modules/invoices/received';
 import { getSettings, type Settings } from '../../modules/settings/settings';
 import { workflowOf } from '../invoicing';
+import type { AnnexureRules } from '../invoicing/rules';
 import { expectedDate } from './dates';
 import { commonBlockers, deriveStatus, type InvoiceSummary } from './status';
 import type { MilestoneTerms, VerificationKind, VerificationState } from './types';
@@ -32,7 +33,8 @@ interface BatchRow {
 }
 
 export interface Terms {
-  annexure: { id: string; code: string; name: string; workflow: string };
+  /* `rules` is missing in snapshots taken before the Annexure rules could be configured: the service's defaults apply. */
+  annexure: { id: string; code: string; name: string; workflow: string; rules?: AnnexureRules };
   program: { id: string; name: string };
   course: { id: string; name: string; code: string | null; category: string | null; duration_value: number | null; duration_unit: string | null };
   financial: {
@@ -109,7 +111,7 @@ export async function resolveTerms(db: Db, b: BatchRow): Promise<{ terms: Terms 
     [set.id],
     db,
   );
-  const annexure = (await one<Terms['annexure']>('SELECT id, code, name, workflow FROM annexure_types WHERE id = $1', [b.annexure_type_id], db))!;
+  const annexure = (await one<Terms['annexure']>('SELECT id, code, name, workflow, rules FROM annexure_types WHERE id = $1', [b.annexure_type_id], db))!;
   const program = (await one<Terms['program']>('SELECT id, name FROM programs WHERE id = $1', [b.program_id], db))!;
   const course = (await one<Terms['course']>(
     'SELECT id, name, code, category, duration_value, duration_unit FROM courses WHERE id = $1',
@@ -173,9 +175,9 @@ export async function initializeFinancialWorkflow(
 }
 
 /* The active (issued) invoice of each milestone of a batch: its total, what has been received and its due date. */
-async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, InvoiceSummary>> {
-  const list = await rows<InvoiceSummary & { milestone_id: string }>(
-    `SELECT i.milestone_id, i.total_amount::text AS total, (${receivedSql('i')})::numeric(14,2)::text AS received, i.due_date
+async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, InvoiceSummary & { invoice_date: string }>> {
+  const list = await rows<InvoiceSummary & { invoice_date: string; milestone_id: string }>(
+    `SELECT i.milestone_id, i.total_amount::text AS total, (${receivedSql('i')})::numeric(14,2)::text AS received, i.due_date, i.invoice_date
      FROM invoices i WHERE i.batch_id = $1 AND i.status = 'ISSUED'`,
     [batchId],
     db,
@@ -238,6 +240,7 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
 
 interface MilestoneRow extends MilestoneTerms {
   id: string;
+  snapshot_id: string;
   expected_date: string | null;
   invoice_quantity: number;
   invoice_quantity_source: 'DEFAULT' | 'MANUAL';
@@ -245,6 +248,13 @@ interface MilestoneRow extends MilestoneTerms {
   can_generate: boolean;
   blockers: string[];
   not_eligible: boolean;
+}
+
+/* What the next milestone needs to know of the one before it. */
+interface Before {
+  code: string;
+  date: string | null;
+  waiting: boolean;
 }
 
 /* The live verifications of a batch, with the kinds of their documents and the placement %. */
@@ -274,36 +284,40 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
     db,
   );
   if (!b) return 0;
-  const snap = await one<{ terms: Terms }>(
-    'SELECT terms FROM batch_financial_snapshots WHERE batch_id = $1 ORDER BY revision DESC LIMIT 1',
-    [batchId],
-    db,
-  );
-  if (!snap) return 0;
-  const workflow = workflowOf(snap.terms.annexure.workflow);
+  /* Each milestone goes by the Annexure rules of its own snapshot: one that was invoiced keeps its terms when they are revised. */
+  const snapshots = await rows<{ id: string; annexure: Terms['annexure'] }>("SELECT id, terms->'annexure' AS annexure FROM batch_financial_snapshots WHERE batch_id = $1", [batchId], db);
+  if (!snapshots.length) return 0;
+  const workflows = new Map(snapshots.map((s) => [s.id, workflowOf(s.annexure)]));
   const settings = await getSettings(db);
   const verifications = await verificationStates(db, batchId);
   const invoices = await invoiceSummaries(db, batchId);
   const milestones = await rows<MilestoneRow>(
-    `SELECT id, ${ITEM_COLUMNS}, expected_date, invoice_quantity, invoice_quantity_source, status, can_generate, blockers, not_eligible
+    `SELECT id, snapshot_id, ${ITEM_COLUMNS}, expected_date, invoice_quantity, invoice_quantity_source, status, can_generate, blockers, not_eligible
      FROM batch_milestones WHERE batch_id = $1 ORDER BY sequence`,
     [batchId],
     db,
   );
   const ctx = { today: when, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, verifications };
   let changed = 0;
+  /* The milestone before, for a schedule that counts from invoice to invoice. */
+  let previous = null as Before | null;
   for (const m of milestones) {
     const invoice = invoices.get(m.id) ?? null;
-    const expected = invoice ? m.expected_date : expectedDate(m, b);
+    const before: Before | null = previous;
+    const expected: string | null = invoice ? m.expected_date : expectedDate(m, b, before?.date);
     const quantity = !invoice && m.invoice_quantity_source === 'DEFAULT' ? defaultQuantity(b, settings) || m.invoice_quantity : m.invoice_quantity;
+    /* Its days count from that invoice, so it cannot come first. A milestone that is not payable holds nothing up. */
+    const waitsFor = m.date_method === 'DAYS_AFTER_PREVIOUS' && before?.waiting ? before.code : null;
     const blockers = [
+      ...(waitsFor ? [`Waits for the invoice of ${waitsFor}`] : []),
       ...commonBlockers({ batchStatus: b.status, expectedDate: expected, today: when, invoiceQuantity: quantity }),
-      ...workflow.conditionBlockers(m, ctx),
+      ...workflows.get(m.snapshot_id)!.conditionBlockers(m, ctx),
     ];
     let notEligible = m.not_eligible;
-    /* The stipulated period of the placement condition has passed (OPEN_QUESTIONS Q-21): not payable, never a receivable. */
+    /* The stipulated period of the placement condition has passed (OPEN_QUESTIONS Q-21): not payable, never a receivable. It has
+       not begun while the milestone still waits for our own invoice before it. */
     if (
-      !invoice && !notEligible && m.eligibility_type === 'PLACEMENT' && m.not_payable_after_days && expected &&
+      !invoice && !notEligible && !waitsFor && m.eligibility_type === 'PLACEMENT' && m.not_payable_after_days && expected &&
       when > addDays(expected, m.not_payable_after_days) && blockers.length > 0
     ) {
       notEligible = true;
@@ -314,6 +328,7 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
       );
       await audit(db, null, { action: 'milestone.not_eligible', entity: 'batch_milestone', recordId: m.id, reason: reasonText });
     }
+    previous = { code: m.code, date: invoice ? invoice.invoice_date : expected, waiting: !invoice && !notEligible };
     const s = deriveStatus({
       today: when,
       upcomingWindowDays: settings.upcoming_window_days,

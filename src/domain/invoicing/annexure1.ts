@@ -1,52 +1,33 @@
-import { displayDate } from '../../lib/format';
-import type { EligibilityContext, MilestoneTerms } from '../milestones/types';
-import { milestoneLine, neededKinds, placementBlockers, structureProblems, verificationBlockers, type AnnexureWorkflow, type LineInput } from './workflow';
+import type { AnnexureRules } from './rules';
+import { describeWith, milestoneLine, structureProblems, typeBlockers, type AnnexureWorkflow } from './workflow';
 
 /*
  * Annexure 1 invoice-generation service (PRD §6.2, §7.3): training commencement → course completion & certification →
- * job / placement. Its own rules:
- * - Commencement: the batch must be approved and training must actually have commenced (the approved commencement date has
- *   passed), with the commencement verification.
+ * job / placement. Its rules are its own configuration (Annexure types); these are the defaults it starts with:
+ * - Commencement first, with the commencement verification; training must actually have commenced.
  * - Completion & certification: BOTH the completion and the certification verifications.
- * - Placement: the approved placement % must reach this Annexure's own threshold (75% by default, from the Annexure-I bid);
- *   until then the final milestone stays disabled.
- * Percentages, names, dates, thresholds and documents come from the Annexure 1 configuration, never from this file.
+ * - Placement last: the approved placement % must reach this Annexure's own threshold (75% by default, from the Annexure-I
+ *   bid); until then the final milestone stays disabled.
+ * Percentages, names, dates, thresholds and documents come from the Annexure 1 milestone configuration, never from this file.
  */
-export const annexure1: AnnexureWorkflow = {
-  key: 'ANNEXURE_1',
-  label: 'Annexure 1',
-  eligibilityTypes: {
+export const ANNEXURE_1_RULES: AnnexureRules = {
+  milestone_types: {
     COMMENCEMENT: ['COMMENCEMENT'],
     COMPLETION_CERTIFICATION: ['COMPLETION', 'CERTIFICATION'],
     PLACEMENT: ['PLACEMENT'],
     CUSTOM: [],
   },
-
-  validateSet(items: MilestoneTerms[]): string[] {
-    const out = structureProblems(this, items);
-    const first = [...items].sort((a, b) => a.sequence - b.sequence)[0];
-    if (first && first.eligibility_type !== 'COMMENCEMENT' && first.eligibility_type !== 'CUSTOM')
-      out.push('Annexure 1 starts with the training commencement milestone');
-    return out;
-  },
-
-  conditionBlockers(m: MilestoneTerms, ctx: EligibilityContext): string[] {
-    const out = verificationBlockers(neededKinds(this, m), m, ctx);
-    if (m.eligibility_type === 'COMMENCEMENT') {
-      const v = ctx.verifications.get('COMMENCEMENT');
-      if (v && v.event_date > ctx.today) out.push(`Training commences on ${displayDate(v.event_date)}`);
-    }
-    if (m.eligibility_type === 'PLACEMENT') out.push(...placementBlockers(m, ctx));
-    return out;
-  },
-
-  describe: (d) =>
-    [d.program, d.course, `Batch ${d.batch}`, d.annexure, `Milestone ${d.milestone.sequence} (${d.milestone.name})`]
-      .concat(d.duration ? [`Duration ${d.duration}`] : [])
-      .join(' – '),
-
-  /* Annexure 1: the milestone's own share of the batch's value, on the milestone's own quantity. */
-  invoiceLine(i: LineInput) {
-    return milestoneLine(this, i);
-  },
+  first_milestone: 'COMMENCEMENT',
+  placement_last: true,
 };
+
+export const annexure1 = (rules: AnnexureRules = ANNEXURE_1_RULES, label = 'Annexure 1'): AnnexureWorkflow => ({
+  key: 'ANNEXURE_1',
+  label,
+  rules,
+  validateSet: (items) => structureProblems(label, rules, items),
+  conditionBlockers: (m, ctx) => typeBlockers(rules, m, ctx),
+  describe: describeWith,
+  /* Annexure 1: the milestone's own share of the batch's value, on the milestone's own quantity. */
+  invoiceLine: (i) => milestoneLine(label, rules, i),
+});
