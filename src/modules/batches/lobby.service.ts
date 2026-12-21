@@ -30,6 +30,9 @@ interface LobbyRow extends WaitingBatch {
   /* Its own engagement order, and the one of its client (else the default client) that is printed without it. */
   engagement_order: string | null;
   client_engagement_order: string | null;
+  /* What the Configure form fills in when the batch has none: the client's, else the last one entered on a batch, else on a client. */
+  suggested_engagement_order: string | null;
+  suggested_from: 'CLIENT' | 'LAST_BATCH' | 'OTHER_CLIENT' | null;
   /* What its invoicing follows, once configured. */
   configured: {
     revision: number;
@@ -94,21 +97,33 @@ export const lobbyService = {
     }
     const from = `${FROM} WHERE ${where.join(' AND ')}`;
     const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
-    const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions'>>(
+    type Row = Omit<LobbyRow, 'needs' | 'suggestions' | 'suggested_engagement_order' | 'suggested_from'> & { last_batch_order: string | null; other_client_order: string | null };
+    const list = await rows<Row>(
       `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
               p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at,
               CASE WHEN s.revision IS NULL THEN 'WAITING' ELSE 'CONFIGURED' END AS state, ${TERMS} AS configured,
               (SELECT min(w.start_date) FROM batches w WHERE w.course_id = b.course_id AND ${WAITING('w')}) AS waiting_from,
               b.engagement_order,
-              (SELECT cl.engagement_order FROM clients cl WHERE cl.is_active AND (cl.id = b.client_id OR (b.client_id IS NULL AND cl.is_default)) LIMIT 1) AS client_engagement_order
+              (SELECT cl.engagement_order FROM clients cl WHERE cl.is_active AND (cl.id = b.client_id OR (b.client_id IS NULL AND cl.is_default)) LIMIT 1) AS client_engagement_order,
+              (SELECT x.engagement_order FROM batches x WHERE x.deleted_at IS NULL AND btrim(coalesce(x.engagement_order, '')) <> '' ORDER BY x.updated_at DESC, x.id LIMIT 1) AS last_batch_order,
+              (SELECT cl.engagement_order FROM clients cl WHERE cl.is_active AND btrim(coalesce(cl.engagement_order, '')) <> '' ORDER BY cl.updated_at DESC, cl.id LIMIT 1) AS other_client_order
        ${from}
        ORDER BY s.revision IS NOT NULL, CASE WHEN s.revision IS NULL THEN b.start_date END NULLS LAST, b.start_date DESC, b.created_at, b.id
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, q.limit, (q.page - 1) * q.limit],
     );
     const data: LobbyRow[] = [];
-    for (const b of list)
+    for (const { last_batch_order, other_client_order, ...row } of list) {
+      const [suggested_engagement_order, suggested_from] = row.client_engagement_order
+        ? [row.client_engagement_order, 'CLIENT' as const]
+        : last_batch_order
+          ? [last_batch_order, 'LAST_BATCH' as const]
+          : other_client_order
+            ? [other_client_order, 'OTHER_CLIENT' as const]
+            : [null, null];
+      const b = { ...row, suggested_engagement_order, suggested_from };
       data.push(b.state === 'CONFIGURED' ? { ...b, needs: [], suggestions: [] } : { ...b, needs: await needsOf(database(), b), suggestions: b.course_id ? [] : await suggest(b) });
+    }
     return { data, meta: pageMeta(q.page, q.limit, total) };
   },
 

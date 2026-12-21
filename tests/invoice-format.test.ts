@@ -64,7 +64,7 @@ describe('the engagement order of one batch', () => {
     /* As the synchronization leaves a started batch (tests/started-batches.test.ts). */
     await t.db.query("UPDATE batches SET source = 'API', external_id = 'IPP-T-1', external_code = 'IPP-T-1', external_started_at = now() WHERE id = $1", [batchId]);
     const row = async () => ((await t.as('super').get('/lobby?state=WAITING')).body.data as { id: string }[]).find((b) => b.id === batchId);
-    expect(await row()).toMatchObject({ engagement_order: null, client_engagement_order: 'TEST/WO/01 dated 01/12/2026' });
+    expect(await row()).toMatchObject({ engagement_order: null, client_engagement_order: 'TEST/WO/01 dated 01/12/2026', suggested_engagement_order: 'TEST/WO/01 dated 01/12/2026', suggested_from: 'CLIENT' });
     expect((await t.as('super').patch(`/batches/${batchId}`, { engagement_order: 'X'.repeat(201) })).status).toBe(422);
     const own = await t.as('super').patch(`/batches/${batchId}`, { engagement_order: 'TEST/WO/02 dated 05/12/2026' });
     expect(own.status, JSON.stringify(own.body)).toBe(200);
@@ -72,6 +72,16 @@ describe('the engagement order of one batch', () => {
     expect((await t.as('super').post(`/batches/${batchId}/approve`)).status).toBe(200);
     const c = await issue(batchId);
     expect(c.buyer.engagement_order).toBe('TEST/WO/02 dated 05/12/2026');
+  });
+
+  it('is filled in from the last batch when the client has none', async () => {
+    expect((await t.as('super').put(`/clients/${clientId}`, { ...CLIENT, engagement_order: null })).status).toBe(200);
+    const ids = await makeCourse(t);
+    const batchId = await makeBatch(t, ids, 'ANNEXURE_1');
+    await t.db.query("UPDATE batches SET source = 'API', external_id = 'IPP-T-2', external_code = 'IPP-T-2', external_started_at = now() WHERE id = $1", [batchId]);
+    const row = ((await t.as('super').get('/lobby?state=WAITING')).body.data as { id: string }[]).find((b) => b.id === batchId);
+    expect(row).toMatchObject({ engagement_order: null, client_engagement_order: null, suggested_engagement_order: 'TEST/WO/02 dated 05/12/2026', suggested_from: 'LAST_BATCH' });
+    expect((await t.as('super').put(`/clients/${clientId}`, { ...CLIENT, engagement_order: 'TEST/WO/01 dated 01/12/2026' })).status).toBe(200);
   });
 });
 
