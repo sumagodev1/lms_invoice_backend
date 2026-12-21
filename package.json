@@ -18,6 +18,8 @@
     "db:migrate:prod": "node dist/db/cli.js migrate",
     "admin:create": "tsx src/db/cli.ts create-admin",
     "admin:create:prod": "node dist/db/cli.js create-admin",
+    "data:reset": "tsx src/db/cli.ts reset-test-data",
+    "data:reset:prod": "node dist/db/cli.js reset-test-data",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:pg": "vitest run --mode postgres --no-file-parallelism",

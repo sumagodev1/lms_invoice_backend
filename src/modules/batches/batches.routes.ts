@@ -30,6 +30,8 @@ const fields = {
   client_po_number: optionalText('Client PO number', 60).optional(),
   client_po_line_item: optionalText('Client PO line item', 20).optional(),
   client_po_date: isoDate('Client PO date').nullable().optional(),
+  /* Printed on its invoices; empty = the one of the client. */
+  engagement_order: optionalText('Engagement order', 200).optional(),
   client_id: uuid.nullable().optional(),
   remarks: optionalText('Remarks', 2000).optional(),
 };
@@ -102,6 +104,7 @@ batchesApi.patch(
         client_po_number: fields.client_po_number,
         client_po_line_item: fields.client_po_line_item,
         client_po_date: fields.client_po_date,
+        engagement_order: fields.engagement_order,
         client_id: fields.client_id,
         remarks: fields.remarks,
         reason: reason.optional(),

@@ -54,6 +54,14 @@ files, and a reverse proxy that adds HTTPS.
 **Update:** back up, `npm ci`, `npm run build`, `npm run db:migrate:prod`, restart. Migrations only go forward and an applied one is
 never edited (its checksum is verified). To go back after a migration has run, restore the backup.
 
+**Removing test data (a test system only):** `npm run data:reset:prod` counts what would go and changes nothing. It removes
+batches, purchase orders, invoices, payments, verifications, mails, notifications, their stored files, the document counters (the
+next invoice is 0001 again) and the audit log, and keeps users, roles, settings, Annexures, PO templates, API connections,
+programs, courses, centres, fees, clients and the company. `-- --masters` also removes programs, courses, centres, fees, clients
+and the company. It removes only when run again with `-- --yes <database name>` (add `--masters` for those too). Back up first,
+switch off automatic invoices on the Annexures, and never run it on a system with real invoices. Started batches of IPP come back
+at the next synchronization.
+
 **Back up the database and `STORAGE_DIR` together**, and keep `SECRETS_KEY` somewhere safe. An issued PDF is stored once and never
 made again: a database without its files has invoices that cannot be downloaded.
 

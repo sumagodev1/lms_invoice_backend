@@ -59,6 +59,8 @@ export interface InvoiceBatch {
   client_po_number: string | null;
   client_po_line_item: string | null;
   client_po_date?: string | null;
+  /* The batch's own engagement order; null = the client's. */
+  engagement_order?: string | null;
 }
 
 export interface PoReference {
@@ -190,7 +192,8 @@ export function buildInvoiceContent(i: {
     due_date: i.dueDate,
     workflow: t.annexure.workflow,
     seller: i.seller,
-    buyer: i.buyer,
+    /* The engagement order printed: the batch's own, else the client's. */
+    buyer: { ...i.buyer, engagement_order: i.batch.engagement_order || i.buyer.engagement_order || null },
     po: i.po,
     program: t.program,
     course: t.course,

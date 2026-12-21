@@ -73,7 +73,7 @@ const lockMilestone = async (db: Db, id: string) => {
 
 const batchOf = (db: Db, id: string) =>
   one<BatchRow>(
-    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_po_date, client_id,
+    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_po_date, engagement_order, client_id,
             annexure_type_id, ${studentsFromSql('batches')} AS students_from
      FROM batches WHERE id = $1`,
     [id],
