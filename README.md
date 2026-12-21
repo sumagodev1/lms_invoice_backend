@@ -58,7 +58,9 @@ never edited (its checksum is verified). To go back after a migration has run, r
 batches, purchase orders, invoices, payments, verifications, mails, notifications, their stored files, the document counters (the
 next invoice is 0001 again) and the audit log, and keeps users, roles, settings, Annexures, PO templates, API connections,
 programs, courses, centres, fees, clients and the company. `-- --masters` also removes programs, courses, centres, fees, clients
-and the company. It removes only when run again with `-- --yes <database name>` (add `--masters` for those too). Back up first,
+and the company. `-- --all` removes everything but the Super Admin users: the other users, the IPP connection, PO templates, the
+company, and any change to the roles, Annexures and settings, which come back as on a new installation. It removes only when run
+again with `-- --yes <database name>` (add `--masters` or `--all` as above). Back up first,
 switch off automatic invoices on the Annexures, and never run it on a system with real invoices. Started batches of IPP come back
 at the next synchronization.
 

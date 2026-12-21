@@ -2,7 +2,8 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { env } from '../src/config/env';
-import { one, rows } from '../src/db/database';
+import { one, pgliteDatabase, rows } from '../src/db/database';
+import { migrate } from '../src/db/migrate';
 import { resetTestData } from '../src/db/reset';
 import { setToday } from '../src/lib/dates';
 import { approvedBatch, createTestContext, type TestContext } from './helpers/app';
@@ -90,5 +91,77 @@ describe('removing the test data', () => {
     expect(await n('milestone_config_sets')).toBeGreaterThan(0);
     expect(await n('users')).toBeGreaterThan(0);
     expect((await t.as('super').get('/settings')).status).toBe(200);
+  });
+});
+
+describe('removing everything but the Super Admin', () => {
+  /* What the seeded tables hold, without ids, times and who: to compare with a new installation. */
+  const shape = async (db: Parameters<typeof rows>[2]) => ({
+    roles: await rows('SELECT name, description, is_super, is_active FROM roles WHERE deleted_at IS NULL ORDER BY name', [], db),
+    permissions: await rows('SELECT r.name, p.permission FROM role_permissions p JOIN roles r ON r.id = p.role_id ORDER BY 1, 2', [], db),
+    annexures: await rows('SELECT code, name, workflow, rules, invoice_description, auto_invoice, invoice_mail_to, reminder_days, is_active FROM annexure_types ORDER BY code', [], db),
+    terms: await rows(
+      `SELECT t.code, s.name, s.version, s.effective_from, s.status, i.sequence, i.code AS item, i.percentage, i.date_method, i.date_value
+       FROM milestone_config_sets s JOIN annexure_types t ON t.id = s.annexure_type_id JOIN milestone_config_items i ON i.set_id = s.id ORDER BY 1, 3, 6`,
+      [],
+      db,
+    ),
+    settings: await rows('SELECT key, value FROM settings ORDER BY key', [], db),
+  });
+
+  it('keeps the Super Admin users and makes the rest as on a new installation', async () => {
+    /* Test data of every kind: a batch with an invoice, a company, a changed Annexure, setting and role, another user. */
+    expect((await t.as('super').post('/company-profiles', COMPANY)).status).toBe(201);
+    expect((await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27' })).status).toBe(201);
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
+    const m = (await t.as('super').get(`/batches/${batchId}`)).body.data.milestones[0] as { id: string };
+    const inv = await t.as('super').post(`/batch-milestones/${m.id}/invoices`);
+    expect(inv.status, JSON.stringify(inv.body)).toBe(201);
+    await t.db.query("UPDATE annexure_types SET auto_invoice = true, invoice_mail_to = '[\"test@example.com\"]' WHERE code = 'ANNEXURE_1'");
+    await t.db.query("UPDATE settings SET value = '45' WHERE key = 'payment_terms_days'");
+    await t.db.query("DELETE FROM role_permissions WHERE permission = 'reports.view'");
+    await t.db.query("INSERT INTO roles (name) VALUES ('Test Role')");
+    const supers = await rows<{ id: string; email: string; password_hash: string }>(
+      'SELECT u.id, u.email, u.password_hash FROM users u JOIN roles r ON r.id = u.role_id WHERE r.is_super AND u.deleted_at IS NULL ORDER BY u.email',
+      [],
+      t.db,
+    );
+    expect(supers.length).toBeGreaterThan(0);
+    expect(await n('users')).toBeGreaterThan(supers.length);
+
+    const dry = await resetTestData(t.db, { masters: true, all: true, apply: false });
+    expect(dry.applied).toBe(false);
+    expect(dry.kept).toEqual(supers.map((u) => u.email));
+    expect(await n('invoices')).toBe(1);
+
+    const r = await resetTestData(t.db, { masters: true, all: true, apply: true });
+    expect(r.applied).toBe(true);
+    /* Only the Super Admin users, as they were, with the Super Admin role. */
+    const left = await rows<{ id: string; email: string; password_hash: string; is_super: boolean }>(
+      'SELECT u.id, u.email, u.password_hash, r.is_super FROM users u JOIN roles r ON r.id = u.role_id ORDER BY u.email',
+      [],
+      t.db,
+    );
+    expect(left).toEqual(supers.map((u) => ({ ...u, is_super: true })));
+    expect((await t.as('super').get('/settings')).status).toBe(200);
+    /* Nothing else is left. */
+    for (const table of ['batches', 'invoices', 'programs', 'courses', 'clients', 'company_profiles', 'documents', 'po_templates', 'api_configurations', 'number_sequences'])
+      expect(await n(table), table).toBe(0);
+    expect(await rows('SELECT action FROM audit_logs', [], t.db)).toEqual([{ action: 'system.reset_test_data' }]);
+    /* Roles, Annexures, payment terms and settings as a new installation has them. */
+    const fresh = await pgliteDatabase();
+    await migrate(fresh);
+    expect(await shape(t.db)).toEqual(await shape(fresh));
+    await fresh.close();
+    /* The history guards are on, and the system works: a program can be added again. */
+    expect((await one<{ n: number }>("SELECT count(*)::int AS n FROM pg_trigger WHERE tgname IN ('invoices_history', 'documents_history') AND tgenabled = 'O'", [], t.db))!.n).toBe(2);
+    expect((await t.as('super').post('/programs', { name: 'Program after reset' })).status).toBe(201);
+  });
+
+  it('refuses when no active Super Admin user would be left, and changes nothing', async () => {
+    await t.db.query('UPDATE users SET is_active = false');
+    await expect(resetTestData(t.db, { masters: true, all: true, apply: true })).rejects.toThrow(/No active Super Admin/);
+    await t.db.query('UPDATE users SET is_active = true');
+    expect(await n('programs')).toBe(1);
   });
 });
