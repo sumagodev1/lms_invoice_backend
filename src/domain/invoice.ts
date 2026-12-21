@@ -1,5 +1,7 @@
-import { invoiceAmountInWords } from '../lib/format';
-import { taxBreakup, type TaxBreakup } from './invoicing/calculation';
+import { amountInWords, inr } from '../lib/format';
+import { dec, money } from '../lib/money';
+import { taxBreakup, valuePerStudent, type TaxBreakup } from './invoicing/calculation';
+import { renderBasis } from './invoicing/rules';
 import { workflowOf } from './invoicing';
 import { durationText, type InvoiceLine } from './invoicing/workflow';
 import type { Terms } from './milestones/engine';
@@ -41,6 +43,8 @@ export interface Buyer {
   gstin: string | null;
   buyer_name: string | null;
   vendor_code: string | null;
+  /* Missing on invoices issued before it was kept. */
+  engagement_order?: string | null;
 }
 
 export interface InvoiceBatch {
@@ -54,6 +58,7 @@ export interface InvoiceBatch {
   end_date: string;
   client_po_number: string | null;
   client_po_line_item: string | null;
+  client_po_date?: string | null;
 }
 
 export interface PoReference {
@@ -61,9 +66,22 @@ export interface PoReference {
   source: 'CLIENT' | 'SARTHI';
   purchase_order_id: string | null;
   line_item: string | null;
+  /* The date of the order, when known. */
+  date?: string | null;
 }
 
+/* The rate and the value of the whole batch, excluding and including GST, as the amounts table and the basis print them. */
+export interface LineValues {
+  unit_price_excl: string;
+  unit_price_incl: string;
+  batch_value: string;
+}
 export interface InvoiceContent {
+  /*
+   * 2: laid out as the client's sample of 2026-12-21, in tables. Missing on the invoices issued before, which are shown as they
+   * were printed. The fields marked "format 2" are missing on them too.
+   */
+  format?: 2;
   title: string;
   invoice_number: string;
   invoice_date: string;
@@ -80,14 +98,22 @@ export interface InvoiceContent {
   batch: InvoiceBatch;
   milestone: { id: string; sequence: number; code: string; name: string; description: string | null; percentage: string; expected_date: string | null };
   financial: Terms['financial'] & { snapshot_revision: number };
-  line: Omit<InvoiceLine, 'gross'> & { gross: string };
+  line: Omit<InvoiceLine, 'gross'> & { gross: string } & Partial<LineValues>;
   tax: TaxBreakup;
   amount_in_words: string;
   rate_note: string | null;
   terms_and_conditions: string | null;
   footer_text: string | null;
   replaces: { id: string; invoice_number: string } | null;
+  /* Format 2: the programme in the heading, the basis under the amounts, the documents sent with it, and the declaration. */
+  programme?: string;
+  basis?: string | null;
+  documents?: string[];
+  declaration?: string | null;
 }
+const UNITS: Record<string, string> = { PER_CANDIDATE: 'candidate', PER_MONTH: 'month', PER_DAY: 'day' };
+/* 97000.00 → 97,000; 97000.50 → 97,000.50, as the basis of the sample writes a rate. */
+const rupees = (v: string) => inr(v).replace(/\.00$/, '');
 
 export function buildInvoiceContent(i: {
   number: string;
@@ -106,10 +132,14 @@ export function buildInvoiceContent(i: {
   termsAndConditions: string | null;
   footer: string | null;
   replaces: { id: string; invoice_number: string } | null;
+  /* The wording of the settings: the programme, the basis (none when null) and the declaration. */
+  programmeFormat: string;
+  basisFormat: string | null;
+  declaration: string | null;
 }): InvoiceContent {
   const t = i.terms;
   const workflow = workflowOf(t.annexure);
-  const description = workflow.describe(i.descriptionFormat, {
+  const wording = {
     program: t.program.name,
     course: t.course.name,
     batch: i.batch.name,
@@ -117,9 +147,33 @@ export function buildInvoiceContent(i: {
     annexure: t.annexure.name,
     milestone: i.milestone,
     duration: durationText(t.course.duration_value, t.course.duration_unit),
-  });
+  };
+  const description = workflow.describe(i.descriptionFormat, wording);
   const line = workflow.invoiceLine({ financial: t.financial, milestone: i.milestone, quantity: i.milestone.invoice_quantity, description });
   const tax = taxBreakup(line.gross, t.financial, i.seller.state_code, i.buyer.state_code);
+  /* The configured rate is with or without GST: the other one is worked out. Without GST both are the same. */
+  const withGst = dec(1).plus(tax.supply_type === 'NO_GST' ? 0 : dec(t.financial.gst_rate).div(100));
+  const inclusive = t.financial.fee_includes_gst;
+  const rate = dec(line.unit_price);
+  const values: LineValues = {
+    unit_price_excl: money(inclusive ? rate.div(withGst) : rate),
+    unit_price_incl: money(inclusive ? rate : rate.times(withGst)),
+    batch_value: money(inclusive ? valuePerStudent(t.financial).times(line.quantity).div(withGst) : valuePerStudent(t.financial).times(line.quantity)),
+  };
+  const basis = i.basisFormat
+    ? renderBasis(i.basisFormat, {
+        PERCENTAGE: dec(line.percentage).toString(),
+        BATCH: i.batch.name,
+        QUANTITY: String(line.quantity),
+        RATE: rupees(values.unit_price_excl),
+        RATE_WITH_GST: rupees(values.unit_price_incl),
+        UNIT: UNITS[line.pricing_method] ?? 'unit',
+        MILESTONE: i.milestone.name,
+        ANNEXURE: t.annexure.name,
+        COURSE: t.course.name,
+        PROGRAM: t.program.name,
+      }) || null
+    : null;
   const rateNote =
     t.financial.fee_includes_gst && tax.supply_type !== 'NO_GST'
       ? `The approved rate includes GST at ${Number(t.financial.gst_rate)}%: the taxable value is calculated from the inclusive amount.`
@@ -129,6 +183,7 @@ export function buildInvoiceContent(i: {
           ? 'GST not applicable.'
           : null;
   return {
+    format: 2,
     title: 'TAX INVOICE',
     invoice_number: i.number,
     invoice_date: i.date,
@@ -152,12 +207,16 @@ export function buildInvoiceContent(i: {
       expected_date: i.milestone.expected_date,
     },
     financial: { ...t.financial, snapshot_revision: i.snapshotRevision },
-    line: { ...line, gross: line.gross.toFixed(4) },
+    line: { ...line, gross: line.gross.toFixed(4), ...values },
     tax,
-    amount_in_words: invoiceAmountInWords(tax.total),
+    amount_in_words: amountInWords(tax.total),
     rate_note: rateNote,
     terms_and_conditions: i.termsAndConditions,
     footer_text: i.footer,
     replaces: i.replaces,
+    programme: workflow.describe(i.programmeFormat, wording),
+    basis,
+    documents: i.milestone.required_documents.map((d) => d.label),
+    declaration: i.declaration,
   };
 }

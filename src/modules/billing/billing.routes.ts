@@ -59,6 +59,8 @@ const client = z
     gstin: gstin('GST number').optional(),
     buyer_name: optionalText('Buyer name', 200).optional(),
     vendor_code: optionalText('Vendor code', 60).optional(),
+    /* The client's order that engages the seller, as printed: "WO/2026-27/01 dated 01/12/2026". */
+    engagement_order: optionalText('Engagement order', 200).optional(),
     is_active: flag('Active').optional(),
   })
   .strict()

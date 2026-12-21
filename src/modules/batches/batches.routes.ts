@@ -29,6 +29,7 @@ const fields = {
   annexure_type_id: uuid,
   client_po_number: optionalText('Client PO number', 60).optional(),
   client_po_line_item: optionalText('Client PO line item', 20).optional(),
+  client_po_date: isoDate('Client PO date').nullable().optional(),
   client_id: uuid.nullable().optional(),
   remarks: optionalText('Remarks', 2000).optional(),
 };
@@ -100,6 +101,7 @@ batchesApi.patch(
         annexure_type_id: uuid.optional(),
         client_po_number: fields.client_po_number,
         client_po_line_item: fields.client_po_line_item,
+        client_po_date: fields.client_po_date,
         client_id: fields.client_id,
         remarks: fields.remarks,
         reason: reason.optional(),

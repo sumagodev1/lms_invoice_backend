@@ -4,6 +4,7 @@ import { Api, by } from '../../http/api';
 import { ok } from '../../http/respond';
 import { hasChange, NO_CHANGE, sacCode } from '../../http/schemas';
 import { formatProblem, invoiceFormatProblem } from '../../domain/numbering';
+import { basisProblem, descriptionProblem } from '../../domain/invoicing/rules';
 import { audit } from '../../lib/audit';
 
 /*
@@ -30,6 +31,11 @@ export const SETTINGS = {
   /* PRD §10.8–10.9: printed on tax invoices when set. */
   invoice_terms: z.string().trim().max(6000).nullable(),
   invoice_footer: z.string().trim().max(500).nullable(),
+  /* The tax invoice of the sample of 2026-12-21 (OPEN_QUESTIONS Q-64): the programme in its heading, the basis under the
+     amounts and the declaration, each in its own wording. Basis and declaration are left out when empty. */
+  invoice_programme: z.string().trim().min(1).max(300).refine((v) => descriptionProblem(v) === null, (v) => ({ message: descriptionProblem(v) ?? 'Invalid wording' })),
+  invoice_basis: z.string().trim().max(1000).refine((v) => basisProblem(v) === null, (v) => ({ message: basisProblem(v) ?? 'Invalid wording' })).nullable(),
+  invoice_declaration: z.string().trim().max(1000).nullable(),
   /* Q-33: the transaction number of each payment and reversal, e.g. SARTHI/PAY/{FY}/{SEQ:5}. */
   payment_number_format: z.string().trim().refine((v) => formatProblem(v) === null, (v) => ({ message: formatProblem(v) ?? 'Invalid format' })),
   /* Q-34: the payment modes offered when a payment is recorded (codes, e.g. NEFT, CHEQUE). */
@@ -52,6 +58,10 @@ const DEFAULTS: Settings = { upcoming_window_days: 30, payment_terms_days: 30, i
   invoice_sac_code: null,
   invoice_terms: null,
   invoice_footer: null,
+  invoice_programme: '{COURSE} ({ANNEXURE}) – {DURATION}',
+  invoice_basis:
+    'Basis: {PERCENTAGE}% of the total programme value of Batch {BATCH} ({QUANTITY} candidates x Rs. {RATE} excl. GST; Rs. {RATE_WITH_GST} incl. GST per {UNIT}), payable on {MILESTONE} as per the MoU and the {ANNEXURE} financial bid.',
+  invoice_declaration: 'We declare that this invoice shows the actual price of the services described and that all particulars are true and correct.',
   payment_number_format: 'SARTHI/PAY/{FY}/{SEQ:5}',
   payment_modes: ['NEFT', 'RTGS', 'IMPS', 'UPI', 'CHEQUE', 'DEMAND_DRAFT', 'OTHER'],
   payment_allow_overpayment: false,

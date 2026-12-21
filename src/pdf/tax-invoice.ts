@@ -1,203 +1,243 @@
 import type { InvoiceContent } from '../domain/invoice';
-import { addressLines, inr } from '../lib/format';
-import { bottom, fitSize, footers, INK, openDoc, paragraph, type Doc } from './kit';
+import { displayDate, inr } from '../lib/format';
+import { fitSize, INK, MUTED, openDoc, type Doc } from './kit';
 
 /*
- * The Tax Invoice PDF (PRD §10), laid out as the sample tax invoice the client gave: the logo and the heading; the seller on the left, with
- * date, invoice number, PO number and vendor code on the right; BILL TO; one table with black rules, where CGST and SGST share a
- * column; its TOTAL row; the amount in words; the bank details; the seller's name under the space for the signature.
+ * The tax invoice, laid out as the client's sample of 2026-12-21: the logo across the top over a red rule, TAX INVOICE, the
+ * references in a shaded table, supplier and recipient side by side, the amounts with their GST, the amount in words, the basis,
+ * the bank details, the documents enclosed, the declaration and the signature; the seller's address at the foot of each page.
+ * Measures in points from the sample (A4, margins 2 cm at the sides). The sample is set in Calibri, which may not be shipped with
+ * the module: Noto Sans is used, a little smaller, so that the lines break where the sample's do.
  *
- * Every value comes from the invoice's stored content. What the sample does not have is printed only where it applies: the SAC
- * code, the share of the fee, the place of supply in another state, the invoice it replaces, terms and a footer. Drawn once and
- * kept (BR-20). The panel shows the same sheet on the page of the invoice (invoice_front, components/invoice-sheet.tsx).
+ * Every value comes from the invoice's content, stored when it was issued. Invoices issued before this layout keep the PDF they
+ * were issued with (it is stored, never made again).
  */
-const X = 26;
-const SIZE = 9;
-/* The header: where it starts, the edge of the seller's lines, and the size of its text. */
-const TOP = 20;
-const LEFT = X + 16;
-const HEAD = 9.5;
-const THIN = 0.7;
-const THICK = 1.5;
-const PAD = 4;
-type Line = { text: string; bold?: boolean; value?: string } | null | false | undefined;
+const PAGE_H = 841.89;
+const L = 56.7;
+const W = 481.9;
+const MARGINS = { top: 85, bottom: 55, left: L, right: 595.28 - L - W };
+/* 9.5 and 8.5 points of Calibri in the sample. */
+const N = 8.8;
+const S = 7.9;
+const HEAD_FILL = '#D9E2F3';
+const LABEL_FILL = '#EEF2F9';
+const RED = '#C00000';
+const BORDER = 0.5;
+const PX = 5.4;
+const PY = 1.8;
+
+type Para = { text: string; bold?: boolean };
+interface Cell {
+  w: number;
+  paras: Para[];
+  fill?: string;
+  align?: 'left' | 'right' | 'center';
+  size?: number;
+  /* An amount: never broken over two lines, printed smaller instead. */
+  amount?: boolean;
+  /* A heading: no word broken inside, printed smaller instead. */
+  whole?: boolean;
+}
 
 const UNIT: Record<string, string> = { PER_CANDIDATE: 'Candidate', PER_MONTH: 'Month', PER_DAY: 'Day' };
 const plain = (n: string | null | undefined) => String(Number(n ?? 0));
-/* 2026-12-07 → 07/12/26, as on the sample. */
-const shortDate = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(2, 4)}`;
-/* A state or country the address already names is not repeated. */
-const unlessIn = (address: string, name: string) => !address.toLowerCase().includes(name.toLowerCase()) && name;
+const one = (text: string, bold = false): Para[] => [{ text, bold }];
+const label = (w: number, text: string, fill = LABEL_FILL): Cell => ({ w, paras: one(text, true), fill });
+const value = (w: number, text: string): Cell => ({ w, paras: one(text) });
 
-/* Lines of text from (x, y) down; returns where they end. `value`: after a bold label, in the plain weight. */
-function lines(doc: Doc, x: number, y: number, w: number, all: Line[], size = SIZE, lineGap = -1): number {
-  let at = y;
-  for (const l of all) {
-    if (!l) continue;
-    doc.font(l.bold ? 'B' : 'R').fontSize(size).fillColor(INK).text(l.text, x, at, { width: w, lineGap, continued: !!l.value });
-    if (l.value) doc.font('R').text(l.value, { width: w, lineGap });
-    at = doc.y;
-  }
-  return at;
+const longest = (text: string) => text.split(/\s+/).reduce((a, t) => (t.length > a.length ? t : a), '');
+function sizeOf(doc: Doc, c: Cell, p: Para): number {
+  const font = p.bold ? 'B' : 'R';
+  if (c.amount) return fitSize(doc, p.text, c.w - PX * 2 - 0.5, font, c.size ?? N);
+  if (c.whole) return fitSize(doc, longest(p.text), c.w - PX * 2 - 0.5, font, c.size ?? N);
+  return c.size ?? N;
+}
+function heightOf(doc: Doc, c: Cell): number {
+  const lines = c.paras.reduce((h, p) => h + doc.font(p.bold ? 'B' : 'R').fontSize(sizeOf(doc, c, p)).heightOfString(p.text || ' ', { width: c.w - PX * 2, lineGap: -0.5 }), 0);
+  return lines + PY * 2;
 }
 
-/* The logo at the top left, in a box of 150 × 50 points, never larger than it was made. Returns its height. */
-function drawLogo(doc: Doc, logo: Buffer): number {
+/* A row of cells from the left margin, on a new page when it does not fit on this one. Returns where it ends. */
+function row(doc: Doc, y: number, cells: Cell[]): number {
+  const h = Math.max(...cells.map((c) => heightOf(doc, c)));
+  let top = y;
+  if (top + h > PAGE_H - MARGINS.bottom) {
+    doc.addPage();
+    top = MARGINS.top;
+  }
+  let x = L;
+  for (const c of cells) {
+    if (c.fill) doc.rect(x, top, c.w, h).fill(c.fill);
+    let at = top + PY;
+    for (const p of c.paras) {
+      doc.font(p.bold ? 'B' : 'R').fontSize(sizeOf(doc, c, p)).fillColor(INK).text(p.text, x + PX, at, { width: c.w - PX * 2, align: c.align ?? 'left', lineGap: -0.5 });
+      at = doc.y;
+    }
+    doc.lineWidth(BORDER).strokeColor(INK).rect(x, top, c.w, h).stroke();
+    x += c.w;
+  }
+  return top + h;
+}
+
+/* A paragraph across the page, of runs in the plain or bold weight. */
+function paragraph(doc: Doc, y: number, runs: Para[], size: number, opts: { before?: number; after?: number } = {}): number {
+  const text = runs.map((r) => r.text).join('');
+  let top = y + (opts.before ?? 0);
+  const h = doc.font('R').fontSize(size).heightOfString(text, { width: W });
+  if (top + h > PAGE_H - MARGINS.bottom) {
+    doc.addPage();
+    top = MARGINS.top;
+  }
+  runs.forEach((r, i) => {
+    const options = { width: W, continued: i < runs.length - 1, lineGap: -0.5 };
+    doc.font(r.bold ? 'B' : 'R').fontSize(size).fillColor(INK);
+    if (i === 0) doc.text(r.text, L, top, options);
+    else doc.text(r.text, options);
+  });
+  return doc.y + (opts.after ?? 0);
+}
+
+/* The logo across the top, centred, in a box of 450 × 51 points as the sample's, never larger than it was made. */
+function logoBox(doc: Doc, logo: Buffer | null): { width: number; height: number } | null {
+  if (!logo) return null;
   try {
     const { width, height } = (doc as unknown as { openImage(b: Buffer): { width: number; height: number } }).openImage(logo);
-    const scale = Math.min(150 / width, 50 / height, 1);
-    doc.image(logo, LEFT, TOP, { width: width * scale, height: height * scale });
-    return height * scale;
+    const scale = Math.min(450 / width, 51 / height, 1);
+    return { width: width * scale, height: height * scale };
   } catch {
     /* An unreadable image is left out. */
-    return 0;
+    return null;
   }
 }
 
-/*
- * The logo with the heading; the seller, every line from the same edge, with the references in a column of their own on the right;
- * under them BILL TO, set in a little, all its lines from one edge too.
- */
-function header(doc: Doc, c: InvoiceContent, logo: Buffer | null): number {
-  const w = doc.page.width;
-  const high = logo ? drawLogo(doc, logo) : 0;
-  doc.font('B').fontSize(14.5).fillColor(INK).text(c.title, 0, Math.max(TOP + 4, TOP + high / 2 - 10), { width: w, align: 'center' });
-  const y = Math.max(doc.y + 14, high ? TOP + high + 10 : 0);
+/* On every page: the logo (or the seller's name) over a red rule, and the footer. */
+function frame(doc: Doc, c: InvoiceContent, logo: Buffer | null) {
+  const box = logoBox(doc, logo);
+  const footer = c.footer_text || c.seller.address.replace(/\s*\r?\n\s*/g, ' ');
+  const range = doc.bufferedPageRange();
+  for (let i = range.start; i < range.start + range.count; i++) {
+    doc.switchToPage(i);
+    const keep = doc.page.margins;
+    doc.page.margins = { top: 0, bottom: 0, left: 0, right: 0 };
+    let rule: number;
+    if (box && logo) {
+      doc.image(logo, L + (W - box.width) / 2, 22.5, { width: box.width, height: box.height });
+      rule = 22.5 + box.height + 4;
+    } else {
+      doc.font('B').fontSize(14).fillColor(INK).text(c.seller.name, L, 30, { width: W, align: 'center' });
+      rule = doc.y + 4;
+    }
+    doc.lineWidth(1).strokeColor(RED).moveTo(L, rule).lineTo(L + W, rule).stroke();
+    doc.font('R').fontSize(7).fillColor(MUTED).text(footer, L, PAGE_H - 22.5 - 9, { width: W, align: 'center', lineBreak: false, height: 9, ellipsis: true });
+    doc.page.margins = keep;
+  }
+}
+
+function gstRows(c: InvoiceContent): [string, string][] {
+  const t = c.tax;
+  if (t.supply_type === 'INTRA_STATE') return [[`CGST @ ${plain(t.cgst_rate)}%`, inr(t.cgst)], [`SGST @ ${plain(t.sgst_rate)}%`, inr(t.sgst)]];
+  if (t.supply_type === 'INTER_STATE') return [[`IGST @ ${plain(t.igst_rate)}%`, inr(t.igst)]];
+  return [[c.financial.tax_treatment === 'EXEMPT' ? 'GST (Exempt)' : c.financial.tax_treatment === 'NOT_APPLICABLE' ? 'GST (Not applicable)' : 'GST @ 0%', '0.00']];
+}
+
+function body(doc: Doc, c: InvoiceContent) {
   const s = c.seller;
   const b = c.buyer;
-  const refs: Line[] = [
-    { text: `DATE: ${shortDate(c.invoice_date)}`, bold: true },
-    { text: `INVOICE No. – ${c.invoice_number}`, bold: true },
-    { text: `P.O. No.- ${c.po?.number ?? ''}`, bold: true },
-    { text: 'Vendor Code:- ', bold: true, value: b.vendor_code ?? '' },
-    !!c.replaces && { text: `Replaces invoice ${c.replaces.invoice_number}` },
-  ];
-  /* The column begins where the sample has it, or further left when a number needs the room. */
-  const widest = Math.max(...refs.map((l) => (l ? doc.font('B').fontSize(HEAD).widthOfString(l.text + (l.value ?? '')) : 0))) + 2;
-  const x = Math.max(w / 2 + 10, Math.min(w * 0.7, w - X - widest));
-  const sellerEnd = lines(doc, LEFT, y, x - LEFT - 14, [
-    { text: s.name, bold: true },
-    ...addressLines(s.address).map((text) => ({ text })),
-    !!unlessIn(s.address, s.state) && { text: s.state },
-    !!s.gstin && { text: `GSTIN No. : ${s.gstin}`, bold: true },
-    !!s.pan && { text: `Pan No.- ${s.pan}`, bold: true },
-  ], HEAD, 0);
-  const refsEnd = lines(doc, x, y + 20, w - X - x, refs, HEAD, 0);
-  /* The sample leaves room under the seller, for a letterhead's window; a long address takes from it. */
-  const billTo = Math.max(Math.max(sellerEnd, refsEnd) + 24, 196);
-  return lines(doc, LEFT + 15, billTo, 400, [
-    { text: 'BILL TO:', bold: true },
-    { text: b.name, bold: true },
-    ...addressLines(b.billing_address).map((text) => ({ text })),
-    !!unlessIn(b.billing_address, b.state) && { text: b.state },
-    !!unlessIn(b.billing_address, b.country) && { text: b.country },
-    !!b.gstin && { text: `Gst No.- ${b.gstin}`, bold: true },
-    !!b.buyer_name && { text: `Buyer Name :- ${b.buyer_name}`, bold: true },
-    c.tax.supply_type === 'INTER_STATE' && { text: `Place of supply: ${b.state} (${b.state_code})` },
-  ], HEAD, 0);
-}
-
-/* The GST column: its heading, what stands in the line (CGST over SGST), and the sum in the TOTAL row. */
-function gst(c: InvoiceContent): { label: string; line: string; total: string } {
+  const l = c.line;
   const t = c.tax;
-  if (t.supply_type === 'INTRA_STATE') return { label: `CGST (${plain(t.cgst_rate)}%)\n+\nSGST (${plain(t.sgst_rate)}%)`, line: `${inr(t.cgst)}\n+\n${inr(t.sgst)}`, total: inr(t.gst) };
-  if (t.supply_type === 'INTER_STATE') return { label: `IGST (${plain(t.igst_rate)}%)`, line: inr(t.igst), total: inr(t.igst) };
-  const label = c.financial.tax_treatment === 'EXEMPT' ? 'GST\n(Exempt)' : c.financial.tax_treatment === 'NOT_APPLICABLE' ? 'GST\n(Not applicable)' : 'GST (0%)';
-  return { label, line: '0.00', total: '0.00' };
-}
+  let y = MARGINS.top;
+  doc.font('B').fontSize(14).fillColor(INK).text(c.title, L, y, { width: W, align: 'center' });
+  y = doc.y + 8;
 
-function items(doc: Doc, c: InvoiceContent, y: number): number {
-  const unit = UNIT[c.line.pricing_method] ?? 'Unit';
-  const monthly = c.line.pricing_method === 'PER_MONTH' || c.line.pricing_method === 'PER_DAY';
-  const share = plain(c.line.percentage);
-  const tax = gst(c);
-  const t = c.tax;
-  const description = [
-    c.line.description,
-    /* Quantity × unit price is the whole fee: the share invoiced now is said, unless the wording already does. */
-    share !== '100' && !c.line.description.includes(`${share}%`) ? `${share}% of the fee` : '',
-    c.sac_code ? `SAC: ${c.sac_code}` : '',
+  /* The references. */
+  const order = c.po ? `${c.po.number}${c.po.date ? ` dated ${displayDate(c.po.date)}` : ''}` : '';
+  const refs: [string, string][][] = [
+    [['Invoice No.', c.invoice_number], ['Invoice Date', displayDate(c.invoice_date)]],
+    [['Engagement Order', b.engagement_order ?? ''], ['Batch-wise Order', order]],
+    [['Programme', c.programme ?? c.course.name], ['Place of Supply', b.state]],
   ];
-  const columns = [
-    { w: 58, head: 'P.O. Line\nItem', line: c.po?.line_item || '1', total: '', align: 'center' },
-    { w: 196, head: 'Description of Service', line: description.filter(Boolean).join('\n'), total: 'TOTAL', align: 'left' },
-    { w: 64, head: 'Days/Qty', line: monthly ? `${c.line.quantity}\n× ${plain(c.line.billing_units)} ${unit.toLowerCase()}s` : String(c.line.quantity), total: '', align: 'center' },
-    { w: 88, head: `UNIT PRICE\n(Per ${unit})`, line: inr(c.line.unit_price), total: '', align: 'right' },
-    { w: 84, head: 'Total', line: inr(t.taxable), total: inr(t.taxable), align: 'right' },
-    { w: 86, head: tax.label, line: tax.line, total: tax.total, align: 'right' },
-    { w: 94, head: 'Total Amount', line: inr(t.total), total: inr(t.total), align: 'right' },
-  ] as const;
-  const width = doc.page.width - X * 2;
-  const scale = width / columns.reduce((a, k) => a + k.w, 0);
+  for (const r of refs) y = row(doc, y, r.flatMap(([k, v], i) => [label(115, k), value(i ? 125.95 : 125.95, v)]));
+  if (c.replaces) y = row(doc, y, [label(115, 'Replaces Invoice'), value(366.9, c.replaces.invoice_number)]);
+  y += 14;
 
-  /* One row of cells; a number too wide for its column is printed smaller, never broken. */
-  const row = (from: number, key: 'head' | 'line' | 'total', font: 'R' | 'B', least: number): number => {
-    const cells = columns.map((k) => {
-      const text = k[key];
-      const pad = key === 'head' ? 2 : PAD;
-      const w = k.w * scale - pad * 2;
-      const size = key !== 'head' && k.align === 'right' ? Math.min(...text.split('\n').map((s) => fitSize(doc, s, w - 0.5, font, SIZE))) : key === 'head' ? 8.2 : SIZE;
-      return { text, w, pad, size, align: key === 'head' || (key === 'total' && k.align === 'left') ? ('center' as const) : k.align };
-    });
-    const h = Math.max(least, ...cells.map((s) => doc.font(font).fontSize(s.size).heightOfString(s.text || ' ', { width: s.w, lineGap: -1 }) + PAD * 2));
-    let x = X;
-    cells.forEach((s, i) => {
-      if (s.text) doc.font(font).fontSize(s.size).fillColor(INK).text(s.text, x + s.pad, from + PAD, { width: s.w, align: s.align, lineGap: -1 });
-      x += columns[i]!.w * scale;
-      doc.lineWidth(THIN).strokeColor(INK);
-      if (i < cells.length - 1) doc.moveTo(x, from).lineTo(x, from + h).stroke();
-    });
-    return from + h;
-  };
-  const rule = (at: number, weight: number) => doc.lineWidth(weight).strokeColor(INK).moveTo(X, at).lineTo(X + width, at).stroke();
-
-  const head = row(y, 'head', 'B', 42);
-  const line = row(head, 'line', 'R', 82);
-  const end = row(line, 'total', 'B', 19);
-  for (const x of [X, X + width]) doc.lineWidth(THIN).strokeColor(INK).moveTo(x, y).lineTo(x, end).stroke();
-  rule(y, THICK);
-  rule(head, THIN);
-  rule(line, THICK);
-  rule(end, THICK);
-  return end;
-}
-
-function closing(doc: Doc, c: InvoiceContent, from: number): void {
-  const width = doc.page.width - X * 2;
-  const s = c.seller;
-  let y = lines(doc, X, from + 4, width, [{ text: `In Word- ${c.amount_in_words}.`, bold: true }, !!c.rate_note && { text: c.rate_note }]) + 6;
-  /* The bank details and the signature stay together. */
-  if (y + 190 > bottom(doc)) {
-    doc.addPage();
-    y = doc.page.margins.top;
-  }
-  y = lines(doc, X + 6, y, 330, [
-    { text: 'Bank Details:', bold: true },
-    !!s.bank_name && { text: s.bank_name, bold: true },
-    { text: `Account Name: ${s.bank_account_name ?? ''}`, bold: true },
-    { text: `A/C No.: ${s.bank_account_number ?? ''}`, bold: true },
-    { text: `IFSC Code: ${s.bank_ifsc ?? ''}`, bold: true },
-    { text: `BRANCH: ${s.bank_branch ?? ''}`, bold: true },
+  /* Supplier and recipient. */
+  y = row(doc, y, [label(240.95, 'Supplier', HEAD_FILL), label(240.95, 'Bill To (Recipient)', HEAD_FILL)]);
+  const lines = (text: string) => text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).map((x) => ({ text: x }));
+  y = row(doc, y, [
+    { w: 240.95, paras: [{ text: s.name, bold: true }, ...lines(s.address), ...(s.gstin ? one(`GSTIN: ${s.gstin}`) : []), ...(s.pan ? one(`PAN: ${s.pan}`) : []), ...one(`State: ${s.state}`)] },
+    {
+      w: 240.95,
+      paras: [
+        /* "The Registrar" over the institution, as the sample has it: the buyer named on the client, then the client. */
+        ...(b.buyer_name ? [{ text: b.buyer_name, bold: true }, { text: b.name }] : [{ text: b.name, bold: true }]),
+        ...lines(b.billing_address),
+        ...(b.gstin ? one(`GSTIN: ${b.gstin}`) : []),
+        ...one(`State: ${b.state}`),
+        ...(b.vendor_code ? one(`Vendor Code: ${b.vendor_code}`) : []),
+      ],
+    },
   ]);
-  /* Room to sign and stamp, then who signs. */
-  const x = X + width - 230;
-  const sign = y + 34;
-  doc.font('B').fontSize(SIZE).fillColor(INK).text(s.name.toUpperCase(), x, sign, { width: 200, align: 'right' });
-  doc.font('R').text([s.signatory_name, s.signatory_designation].filter(Boolean).join('\n') || 'Authorised Signatory', x, doc.y, { width: 200, align: 'right', lineGap: -1 });
-  doc.x = X;
-  doc.y = Math.max(doc.y, y) + 14;
+  y += 14;
+
+  /* The amounts. */
+  const unit = UNIT[l.pricing_method] ?? 'Unit';
+  const per = l.pricing_method === 'PER_MONTH' || l.pricing_method === 'PER_DAY';
+  const share = plain(l.percentage);
+  const w = [27.5, 209.4, 52.5, 62.5, 65, 65];
+  const head = (i: number, text: string, align: Cell['align'] = 'left'): Cell => ({ w: w[i]!, paras: one(text, true), fill: HEAD_FILL, size: S, align, whole: true });
+  y = row(doc, y, [head(0, 'Sr.'), head(1, 'Description'), head(2, 'Candidates', 'right'), head(3, `Rate per ${unit} (excl. GST)`, 'right'), head(4, 'Batch Value (excl. GST)', 'right'), head(5, `Amount Claimed – ${share}% (excl. GST)`, 'right')]);
+  const money = (i: number, v: string, bold = false, fill?: string): Cell => ({ w: w[i]!, paras: one(v, bold), align: 'right', amount: true, fill });
+  y = row(doc, y, [
+    value(w[0]!, '1'),
+    { w: w[1]!, paras: [{ text: l.description }, ...(per ? one(`For ${plain(l.billing_units)} ${unit.toLowerCase()}s`) : []), ...(c.sac_code ? one(`SAC: ${c.sac_code}`) : [])] },
+    { ...value(w[2]!, String(l.quantity)), align: 'right' },
+    money(3, inr(l.unit_price_excl ?? l.unit_price)),
+    money(4, l.batch_value ? inr(l.batch_value) : ''),
+    money(5, inr(t.taxable)),
+  ]);
+  const span = w.slice(0, 5).reduce((a, x) => a + x, 0);
+  const sum = (text: string, amount: string, strong = false) =>
+    row(doc, y, [{ w: span, paras: one(text, strong), align: 'right', fill: strong ? LABEL_FILL : undefined }, money(5, amount, strong, strong ? LABEL_FILL : undefined)]);
+  y = sum('Total Taxable Value', inr(t.taxable), true);
+  for (const [k, v] of gstRows(c)) y = sum(k, v);
+  y = sum('Total Invoice Value (incl. GST)', inr(t.total), true);
+
+  y = paragraph(doc, y, [{ text: 'Amount in words: ', bold: true }, { text: c.amount_in_words }], N, { before: 5, after: 3 });
+  if (c.basis) y = paragraph(doc, y, [{ text: c.basis }], S, { after: 2 });
+  if (c.rate_note && (!c.basis || t.supply_type === 'NO_GST')) y = paragraph(doc, y, [{ text: c.rate_note }], S, { after: 2 });
+  y += 4;
+
+  /* The bank. */
+  y = row(doc, y, [label(W, 'Bank Details for Payment', HEAD_FILL)]);
+  for (const [k, v] of [['Account Name', s.bank_account_name], ['Account No.', s.bank_account_number], ['IFSC', s.bank_ifsc], ['Bank', s.bank_name], ['Branch', s.bank_branch]] as const)
+    y = row(doc, y, [label(130, k), value(351.9, v ?? '')]);
+  y += 16;
+
+  if (c.documents?.length) y = paragraph(doc, y, [{ text: 'Supporting documents enclosed: ', bold: true }, { text: `${c.documents.join(', ')}.` }], S, { after: 3 });
+  if (c.declaration) y = paragraph(doc, y, [{ text: 'Declaration: ', bold: true }, { text: c.declaration }], S, { after: 6 });
+  if (c.terms_and_conditions) y = paragraph(doc, y, [{ text: 'Terms and Conditions: ', bold: true }, { text: c.terms_and_conditions }], S, { after: 6 });
+
+  /* The signature, kept together. */
+  const signer = [s.signatory_name, s.signatory_designation].filter(Boolean).join(', ');
+  if (y + 60 > PAGE_H - MARGINS.bottom) {
+    doc.addPage();
+    y = MARGINS.top;
+  }
+  const lead = doc.font('R').fontSize(N).widthOfString('For ');
+  const name = Math.min(W - lead, doc.font('B').fontSize(N).widthOfString(s.name));
+  doc.font('R').fontSize(N).fillColor(INK).text('For ', L + W - lead - name, y, { lineBreak: false });
+  doc.font('B').text(s.name, L + W - name, y, { width: name, lineBreak: false, ellipsis: true });
+  y += 12 + 18;
+  doc.font('B').fontSize(N).text('Authorised Signatory (Signature & Seal)', L, y, { width: W, align: 'right' });
+  if (signer) doc.font('R').fontSize(S).text(signer, L, doc.y, { width: W, align: 'right' });
 }
 
 export async function renderTaxInvoice(c: InvoiceContent, opts: { logo: Buffer | null }): Promise<Buffer> {
   const { doc, done } = openDoc({ title: `Tax Invoice ${c.invoice_number}`, subject: c.line.description });
-  doc.page.margins.left = X;
-  doc.page.margins.right = X;
-  closing(doc, c, items(doc, c, header(doc, c, opts.logo) + 6));
-  if (c.terms_and_conditions) {
-    doc.font('B').fontSize(SIZE).fillColor(INK).text('Terms and Conditions:', doc.page.margins.left, doc.y);
-    paragraph(doc, c.terms_and_conditions, 8);
-  }
-  if (c.footer_text || doc.bufferedPageRange().count > 1) footers(doc, c.footer_text ?? '', `Invoice ${c.invoice_number}`);
+  Object.assign(doc.options, { margins: MARGINS });
+  doc.page.margins = { ...MARGINS };
+  body(doc, c);
+  frame(doc, c, opts.logo);
   doc.end();
   return done;
 }

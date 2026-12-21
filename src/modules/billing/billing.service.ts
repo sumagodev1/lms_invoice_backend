@@ -15,7 +15,7 @@ const COMPANY = [
   'name', 'address', 'state', 'state_code', 'country', 'gstin', 'pan', 'email', 'phone', 'bank_name', 'bank_account_name',
   'bank_account_number', 'bank_ifsc', 'bank_branch', 'signatory_name', 'signatory_designation', 'is_active',
 ] as const;
-const CLIENT = ['name', 'billing_address', 'state', 'state_code', 'country', 'gstin', 'buyer_name', 'vendor_code', 'is_active'] as const;
+const CLIENT = ['name', 'billing_address', 'state', 'state_code', 'country', 'gstin', 'buyer_name', 'vendor_code', 'engagement_order', 'is_active'] as const;
 
 type Kind = 'company' | 'client';
 const SPEC = {
@@ -157,7 +157,7 @@ export const clientsService = partyService('client');
 
 const SELLER = `SELECT id, name, address, state, state_code, country, gstin, pan, email, phone, bank_name, bank_account_name, bank_account_number,
   bank_ifsc, bank_branch, signatory_name, signatory_designation, logo_document_id FROM company_profiles`;
-const BUYER = `SELECT id, name, billing_address, state, state_code, country, gstin, buyer_name, vendor_code FROM clients`;
+const BUYER = `SELECT id, name, billing_address, state, state_code, country, gstin, buyer_name, vendor_code, engagement_order FROM clients`;
 
 /* The seller of a new invoice: the default company profile. */
 export async function invoiceSeller(db: Db): Promise<Seller> {

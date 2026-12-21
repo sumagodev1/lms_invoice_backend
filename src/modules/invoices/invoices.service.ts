@@ -73,7 +73,7 @@ const lockMilestone = async (db: Db, id: string) => {
 
 const batchOf = (db: Db, id: string) =>
   one<BatchRow>(
-    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_id,
+    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_po_date, client_id,
             annexure_type_id, ${studentsFromSql('batches')} AS students_from
      FROM batches WHERE id = $1`,
     [id],
@@ -155,13 +155,13 @@ async function amountsOf(milestoneIds: string[]) {
 
 /* The PO printed on the invoice (OPEN_QUESTIONS Q-23): the client's PO number when entered, else the batch's issued SARTHI PO. */
 async function poReference(db: Db, b: BatchRow): Promise<PoReference | null> {
-  if (b.client_po_number) return { number: b.client_po_number, source: 'CLIENT', purchase_order_id: null, line_item: b.client_po_line_item };
-  const po = await one<{ id: string; po_number: string }>(
-    "SELECT id, po_number FROM purchase_orders WHERE batch_id = $1 AND status = 'ISSUED'",
+  if (b.client_po_number) return { number: b.client_po_number, source: 'CLIENT', purchase_order_id: null, line_item: b.client_po_line_item, date: b.client_po_date ?? null };
+  const po = await one<{ id: string; po_number: string; po_date: string }>(
+    "SELECT id, po_number, po_date FROM purchase_orders WHERE batch_id = $1 AND status = 'ISSUED'",
     [b.id],
     db,
   );
-  return po ? { number: po.po_number, source: 'SARTHI', purchase_order_id: po.id, line_item: b.client_po_line_item } : null;
+  return po ? { number: po.po_number, source: 'SARTHI', purchase_order_id: po.id, line_item: b.client_po_line_item, date: po.po_date } : null;
 }
 
 /* The accounting code for services printed on the invoice (OPEN_QUESTIONS Q-41): the course's own, else the one in the settings. */
@@ -482,6 +482,9 @@ export const invoicesService = {
           termsAndConditions: settings.invoice_terms,
           footer: settings.invoice_footer,
           replaces: replaced,
+          programmeFormat: settings.invoice_programme,
+          basisFormat: settings.invoice_basis,
+          declaration: settings.invoice_declaration,
         });
         if (expectedTotal !== undefined && !dec(expectedTotal).equals(content.tax.total))
           throw AppError.state(`The invoice is now ₹${inr(content.tax.total)} for ${content.line.quantity} students, not ₹${inr(expectedTotal)}. Nothing was issued: check it and generate it again.`);

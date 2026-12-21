@@ -44,6 +44,31 @@ const TOKEN = /\{([A-Z_]+)\}/g;
 /* Those that may have no value. */
 const MAY_BE_EMPTY = ['CENTRE', 'MILESTONE_DESCRIPTION', 'DURATION'];
 
+/*
+ * The basis printed under the amounts (the sample of 2026-12-21), with these placeholders. All of them always have a value.
+ */
+export const BASIS_FIELDS = {
+  PERCENTAGE: 'Share of the fee (%)',
+  BATCH: 'Batch',
+  QUANTITY: 'Number of students',
+  RATE: 'Rate excluding GST',
+  RATE_WITH_GST: 'Rate including GST',
+  UNIT: 'What the rate is for: candidate, month or day',
+  MILESTONE: 'Name of the milestone',
+  ANNEXURE: 'Annexure',
+  COURSE: 'Course',
+  PROGRAM: 'Program',
+} as const;
+export type BasisField = keyof typeof BASIS_FIELDS;
+
+export function basisProblem(format: string): string | null {
+  const unknown = [...format.matchAll(TOKEN)].map((m) => m[1]!).find((n) => !(n in BASIS_FIELDS));
+  if (unknown) return `{${unknown}} is not known. Use ${Object.keys(BASIS_FIELDS).map((k) => `{${k}}`).join(' ')}`;
+  if (/[{}]/.test(format.replace(TOKEN, ''))) return 'Write each placeholder in capital letters between { and }, such as {BATCH}';
+  return null;
+}
+export const renderBasis = (format: string, values: Record<BasisField, string>): string => format.replace(TOKEN, (_m, n: BasisField) => values[n]).trim();
+
 export function descriptionProblem(format: string): string | null {
   const names = [...format.matchAll(TOKEN)].map((m) => m[1]!);
   const unknown = names.find((n) => !(n in DESCRIPTION_FIELDS));
