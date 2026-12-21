@@ -57,6 +57,13 @@ const AGREED = {
   start_date: 'start_date', end_date: 'end_date', started_at: 'started_at', ended_at: 'ended_at',
 };
 const connection = async () => (await t.as('super').get(`/api-configs/${configId}`)).body.data;
+/* Each started batch is configured on its own (OPEN_QUESTIONS Q-65): the fee of the course is not enough. */
+const configure = async (id: string) => {
+  const r = await t.as('super').post(`/lobby/${id}/configure`, {});
+  expect(r.status, JSON.stringify(r.body)).toBe(200);
+  return r.body.message as string;
+};
+const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' };
 
 it('is read without a warning: both batches wait for their configuration, with centre, dates and students', async () => {
   expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 2, skipped: 0, errors: [] });
@@ -82,6 +89,8 @@ it('is read without a warning: both batches wait for their configuration, with c
 it('a batch once configured is read only in the list; the one left is still to configure', async () => {
   const [, twelve] = await list();
   await makeFinancialConfig(t, twelve!.course_id, 'ANNEXURE_1');
+  expect((await list()).find((b) => b.id === twelve!.id)).toMatchObject({ state: 'WAITING', needs: [CONFIGURE] });
+  expect(await configure(twelve!.id)).toBe('Sample Batch 12 is configured and has started its milestones.');
   expect((await list()).map((b) => [b.name, b.state])).toEqual([['Sample Batch 7', 'WAITING'], ['Sample Batch 12', 'CONFIGURED']]);
   /* The same answer again changes nothing and makes nothing twice. */
   expect(await sync()).toMatchObject({ created: 0, updated: 0, unchanged: 2, conflicts: 0, errors: [] });
@@ -93,11 +102,13 @@ it('a batch that had ended before it was first seen does not wait for its end', 
   await makeFinancialConfig(t, seven!.course_id, 'ANNEXURE_1', { effective_from: '2026-09-01' });
   const still = async () => (await list()).find((b) => b.id === seven!.id)!;
   /* The payment terms of Annexure 1 as delivered apply to batches from 13/11/2026 on; this one started before that. */
-  expect(await still()).toMatchObject({ state: 'WAITING', needs: [{ code: 'MILESTONES', text: 'The payment terms of the Annexure are not in force on 10/09/2026, the start date of the batch: let them apply from that day or earlier' }] });
+  expect(await still()).toMatchObject({ state: 'WAITING', needs: [{ code: 'MILESTONES', text: 'The payment terms of the Annexure are not in force on 10/09/2026, the start date of the batch: let them apply from that day or earlier' }, CONFIGURE] });
   const set = (await t.as('super').get(`/milestone-configs?annexure_type_id=${await annexureId(t.db, 'ANNEXURE_1')}&status=ACTIVE`)).body.data[0];
   const items = set.items.map((i: { sequence: number; date_method: string; date_value: string | null }) => ({ sequence: i.sequence, date_method: i.date_method, date_value: i.date_value, fixed_date: null }));
   const r = await t.as('super').post(`/milestone-configs/${set.id}/schedule`, { effective_from: '2026-09-10', items });
   expect(r.status, JSON.stringify(r.body)).toBe(200);
+  expect(await still()).toMatchObject({ state: 'WAITING', needs: [CONFIGURE] });
+  await configure(seven!.id);
   expect(await still()).toMatchObject({ state: 'CONFIGURED', needs: [] });
   const m = await milestonesOf(t, seven!.id);
   expect(m.map((x) => [x.code, x.expected_date, x.invoice_quantity])).toEqual([['M1', '2026-09-10', 28], ['M2', '2026-12-14', 28], ['M3', '2027-03-14', 28]]);
@@ -126,12 +137,16 @@ it('takes over what the running system sends beside the sample', async () => {
   });
   expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 4, skipped: 0, errors: [] });
   const [none, early, second, later] = await Promise.all([1, 2, 3, 4].map(async (n) => (await list()).find((b) => b.name === `Made-up Batch ${n}`)!));
-  expect(none).toMatchObject({ state: 'WAITING', needs: [{ code: 'VALUES', text: 'Enter the start date, end date of the batch' }] });
+  expect(none).toMatchObject({ state: 'WAITING', needs: [{ code: 'VALUES', text: 'Enter the start date, end date of the batch' }, CONFIGURE] });
   expect(second).toMatchObject({ state: 'WAITING', needs: [{ code: 'COURSE', text: 'Confirm which course "PHP" is here' }] });
-  expect(later).toMatchObject({ state: 'CONFIGURED', start_date: '2026-12-23' });
+  /* Of a course configured before: it waits for its own Configure, then starts (what was reported on 2026-12-21). */
+  expect(later).toMatchObject({ state: 'WAITING', start_date: '2026-12-23', needs: [CONFIGURE] });
+  await configure(later!.id);
+  expect((await list()).find((b) => b.id === later!.id)).toMatchObject({ state: 'CONFIGURED' });
   expect((await milestonesOf(t, later!.id))[0]).toMatchObject({ expected_date: '2026-12-23', status: 'UPCOMING' });
   /* Ended early: the end date IPP gives counts, not the moment of the end (OPEN_QUESTIONS Q-60). */
   await makeFinancialConfig(t, early!.course_id, 'ANNEXURE_1');
+  await configure(early!.id);
   expect((await milestonesOf(t, early!.id)).map((m) => [m.code, m.expected_date])).toEqual([['M1', '2026-12-14'], ['M2', '2027-04-11'], ['M3', '2027-07-10']]);
 });
 

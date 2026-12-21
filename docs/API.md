@@ -263,6 +263,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/lobby` | `batches.view` | The started batches: first those waiting for their configuration, with what each still needs, then those of the other system whose invoicing is already configured, with what it follows |
 | GET | `/lobby/count` | `batches.view` | How many started batches wait for their configuration, and how many have it |
 | POST | `/lobby/:id/course` | `batches.edit` | Says which course the batch is of, for all batches of that course of the other system: an existing one, or a new one (which needs masters.create) |
+| POST | `/lobby/:id/configure` | `financial_config.configure` | Configures this started batch alone (OPEN_QUESTIONS Q-65): the Annexure and fee of its course, saved before, apply to it, and it starts as soon as nothing else is missing |
 
 ## Scheduled jobs
 

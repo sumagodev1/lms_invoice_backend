@@ -46,6 +46,9 @@ export const SETTINGS = {
     .refine((v) => new Set(v).size === v.length, 'Each payment mode once'),
   /* Q-35: a payment may be more than what is outstanding on the invoice (false = refused). */
   payment_allow_overpayment: z.boolean(),
+  /* Q-65: a started batch waits until a person configures it, even when its course has a fee (false = the fee of the course
+     starts its later batches by themselves). */
+  configure_each_batch: z.boolean(),
 } as const;
 
 export type Settings = { [K in keyof typeof SETTINGS]: z.infer<(typeof SETTINGS)[K]> };
@@ -65,6 +68,7 @@ const DEFAULTS: Settings = { upcoming_window_days: 30, payment_terms_days: 30, i
   payment_number_format: 'SARTHI/PAY/{FY}/{SEQ:5}',
   payment_modes: ['NEFT', 'RTGS', 'IMPS', 'UPI', 'CHEQUE', 'DEMAND_DRAFT', 'OTHER'],
   payment_allow_overpayment: false,
+  configure_each_batch: true,
 };
 
 export async function getSettings(db?: Db): Promise<Settings> {

@@ -52,3 +52,30 @@ lobbyApi.post(
     ok(c.res, r, `Course confirmed for ${r.batches} batch${r.batches === 1 ? '' : 'es'}.${await followUp(by(c))}`);
   },
 );
+
+lobbyApi.post(
+  '/lobby/:id/configure',
+  {
+    auth: 'user',
+    can: 'financial_config.configure',
+    summary: 'Configures this started batch alone (OPEN_QUESTIONS Q-65): the Annexure and fee of its course, saved before, apply to it, and it starts as soon as nothing else is missing',
+    params: idParams,
+    notFound: 'Batch not found',
+    body: z.object({}).strict(),
+  },
+  async (c) => {
+    const r = await lobbyService.configure(by(c), c.params.id);
+    await followUp(by(c));
+    const s = await lobbyService.standing(c.params.id);
+    const name = r.name ?? 'The batch';
+    ok(
+      c.res,
+      s,
+      s.started
+        ? `${name} is configured and has started its milestones.`
+        : s.needs.length
+          ? `${name} is configured. It still waits: ${s.needs.map((n) => n.text).join('; ')}.`
+          : `${name} is configured. It waits for its approval.`,
+    );
+  },
+);

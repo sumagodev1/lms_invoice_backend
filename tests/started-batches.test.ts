@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { STANDARD_RULES } from '../src/domain/invoicing/standard';
 import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
-import { annexureId, createTestContext, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
+import { annexureId, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
 
 /*
  * From "Start batch" in IPP to milestones here. The other system is a small server of this test that answers as
@@ -66,6 +66,9 @@ beforeAll(async () => {
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   expect(r.body.data).toMatchObject({ auto_start: true, sync_frequency_minutes: 1 });
   configId = r.body.data.id;
+  /* These follow a course configured once for all its batches (OPEN_QUESTIONS Q-65 with the setting off); each batch on its own,
+     the default, is the last describe. */
+  expect((await t.as('super').patch('/settings', { configure_each_batch: false })).status).toBe(200);
 });
 afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
@@ -471,5 +474,61 @@ describe('any number of Annexures', () => {
     /* A batch entered by hand is approved by a person. */
     expect(r.body.data.status).toBe('DRAFT');
     expect((await lobby()).some((b) => b.name === 'By hand')).toBe(false);
+  });
+});
+
+describe('each started batch configured on its own (OPEN_QUESTIONS Q-65, the default)', () => {
+  const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' };
+  const configure = (id: string, as: 'super' | 'user' = 'super') => t.as(as).post(`/lobby/${id}/configure`, {});
+
+  it('waits for its own Configure even when its course has a fee, and starts alone with it', async () => {
+    expect((await t.as('super').patch('/settings', { configure_each_batch: true })).status).toBe(200);
+    started.push(batch(70, course(70)), batch(71, course(70)));
+    await sync();
+    const a = (await inLobby('IPP batch 70'))!;
+    const b = (await inLobby('IPP batch 71'))!;
+    expect(a.needs.map((n) => n.code)).toEqual(['ANNEXURE']);
+    expect(((await t.as('super').get('/lobby?state=WAITING&limit=200')).body.data as { each_batch: boolean }[]).every((x) => x.each_batch)).toBe(true);
+    /* The course gets its fee: neither batch starts by itself, each says it waits to be configured. */
+    await makeFinancialConfig(t, a.course_id!, 'ANNEXURE_1');
+    await sync();
+    for (const name of ['IPP batch 70', 'IPP batch 71']) {
+      expect((await inLobby(name))!.needs).toEqual([CONFIGURE]);
+      expect((await byName(name)).status).toBe('DRAFT');
+    }
+    /* Configured: this one starts at once, with the fee of its course; the other one still waits. */
+    const r = await configure(a.id);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.message).toBe('IPP batch 70 is configured and has started its milestones.');
+    expect((await byName('IPP batch 70')).status).toBe('APPROVED');
+    expect(await milestonesOf(t, a.id)).toHaveLength(3);
+    expect((await byName('IPP batch 71')).status).toBe('DRAFT');
+    expect((await inLobby('IPP batch 71'))!.needs).toEqual([CONFIGURE]);
+    /* Who configured which batch, and when. */
+    const log = await t.db.query<{ user_name: string; reason: string }>("SELECT user_name, reason FROM audit_logs WHERE action = 'batch.configure' AND record_id = $1", [a.id]);
+    expect(log.rows).toEqual([{ user_name: 'Test super', reason: 'Configured in Started Courses' }]);
+    expect((await t.db.query<{ configured_by: string | null }>('SELECT configured_by FROM batches WHERE id = $1', [a.id])).rows[0]!.configured_by).toBe(t.users.super.id);
+    expect((await configure(b.id)).body.message).toBe('IPP batch 71 is configured and has started its milestones.');
+  });
+
+  it('says what a configured batch still waits for', async () => {
+    started.push(batch(72, course(70), { students: null }));
+    await sync();
+    const c = (await inLobby('IPP batch 72'))!;
+    expect(c.needs.map((n) => n.code)).toEqual(['CONFIGURE', 'STUDENTS']);
+    expect((await configure(c.id)).body.message).toBe('IPP batch 72 is configured. It still waits: IPP has not given the number of students yet.');
+    expect((await inLobby('IPP batch 72'))!.needs.map((n) => n.code)).toEqual(['STUDENTS']);
+  });
+
+  it('is refused for an approved batch, one entered by hand, and to who may not configure', async () => {
+    const started40 = await byName('IPP batch 70');
+    expect((await configure(started40.id)).status).toBe(409);
+    const ids = await makeCourse(t);
+    const hand = await makeBatch(t, ids, 'ANNEXURE_1');
+    expect((await configure(hand)).status).toBe(409);
+    started.push(batch(73, course(70)));
+    await sync();
+    expect((await configure((await inLobby('IPP batch 73'))!.id, 'user')).status).toBe(403);
+    expect((await t.as('super').post('/lobby/00000000-0000-4000-8000-000000000000/configure', {})).status).toBe(404);
   });
 });

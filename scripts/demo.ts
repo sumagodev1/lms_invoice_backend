@@ -262,7 +262,7 @@ async function main() {
     start_date: day(start), end_date: day(end), started_at: `${day(start)}T04:30:00.000Z`, ended_at: null, updated_at: `${day(start)}T04:30:00.000Z`,
   });
   /* Office Automation runs by Annexure 1 (40% on completion): both were planned to end yesterday, 4 is ended below, 5 by nobody yet. */
-  const ipp: object[] = [started(1, web, 'Pune', -15, 30, 28), started(2, java, 'Pune', 0, 25, 25), started(4, office, 'Nashik', -30, 30, 26, -1), started(5, office, 'Pune', -30, 20, 20, -1)];
+  const ipp: object[] = [started(1, web, 'Pune', -15, 30, 28), started(2, java, 'Pune', 0, 25, 25), started(4, office, 'Nashik', -30, 30, 26, -1), started(5, office, 'Pune', -30, 20, 20, -1), started(6, java, 'Nashik', 3, 20, 20)];
   const ippApi = http.createServer((_q, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ success: true, status: 200, message: 'Data retrieved successfully', data: ipp, meta: { total: ipp.length } }));
@@ -275,12 +275,15 @@ async function main() {
     sync_frequency_minutes: 1, auto_start: true, is_enabled: true,
   });
   await call('super', 'POST', `/api-configs/${ippConfig.id}/sync`);
-  /* Web Development is configured, so its batch goes on by itself; Java waits; the second Web Development has to be confirmed. */
+  /* Web Development and Office Automation get their fee and their batches are configured; the two Java batches wait, each to be
+     configured on its own (OPEN_QUESTIONS Q-65); the second Web Development has to be confirmed. */
   const all = await call<(Json & { name: string })[]>('super', 'GET', '/courses');
   for (const [there, annexure_type_id, fee_per_student] of [[web, third.id, '15000.00'], [office, annexure(1), '9000.00']] as const) {
     const fee = await call('super', 'POST', '/financial-configs', { course_id: all.find((c) => c.name === there.name)!.id, annexure_type_id, fee_per_student, fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
     await call('super', 'POST', `/financial-configs/${fee.id}/activate`, {});
   }
+  for (const b of await call<(Json & { id: string; name: string })[]>('super', 'GET', '/lobby?state=WAITING&limit=100'))
+    if (['IPP WEB_DEV 1', 'IPP OFFICE 4', 'IPP OFFICE 5'].includes(b.name)) await call('super', 'POST', `/lobby/${b.id}/configure`, {});
   ipp.push(started(3, webNashik, 'Nashik', -1, 30, 30));
   /* One student fewer there: taken over here, with a log row by the system. Batch 4 is ended, a day later than planned. */
   ipp[0] = { ...ipp[0], students: 27 };

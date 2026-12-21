@@ -5,6 +5,7 @@ import { clientOrderSql, orderFallbacks, pickOrder, type OrderFrom } from './eng
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
+import { getSettings } from '../settings/settings';
 import { needsOf, WAITING_COLUMNS, type Need, type WaitingBatch } from './start';
 
 /*
@@ -34,6 +35,8 @@ interface LobbyRow extends WaitingBatch {
   /* What the Configure form fills in when the batch has none: the client's, else the last one entered on a batch, else on a client. */
   suggested_engagement_order: string | null;
   suggested_from: OrderFrom | null;
+  /* Q-65: each started batch is configured on its own (setting configure_each_batch); false = by its course. */
+  each_batch: boolean;
   /* What its invoicing follows, once configured. */
   configured: {
     revision: number;
@@ -98,7 +101,7 @@ export const lobbyService = {
     }
     const from = `${FROM} WHERE ${where.join(' AND ')}`;
     const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
-    const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions' | 'suggested_engagement_order' | 'suggested_from'>>(
+    const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions' | 'suggested_engagement_order' | 'suggested_from' | 'each_batch'>>(
       `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
               p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at,
               CASE WHEN s.revision IS NULL THEN 'WAITING' ELSE 'CONFIGURED' END AS state, ${TERMS} AS configured,
@@ -112,9 +115,10 @@ export const lobbyService = {
     );
     const data: LobbyRow[] = [];
     const fallbacks = await orderFallbacks(database());
+    const each_batch = (await getSettings()).configure_each_batch;
     for (const row of list) {
       const s = pickOrder(row.client_engagement_order, fallbacks);
-      const b = { ...row, suggested_engagement_order: s.order, suggested_from: s.from };
+      const b = { ...row, suggested_engagement_order: s.order, suggested_from: s.from, each_batch };
       data.push(b.state === 'CONFIGURED' ? { ...b, needs: [], suggestions: [] } : { ...b, needs: await needsOf(database(), b), suggestions: b.course_id ? [] : await suggest(b) });
     }
     return { data, meta: pageMeta(q.page, q.limit, total) };
@@ -187,5 +191,32 @@ export const lobbyService = {
       if (c === 'uq_batches_name') throw AppError.duplicate('This course already has a batch with the same name.');
       throw err;
     }
+  },
+
+  /*
+   * Q-65: a person configures this started batch: its Annexure, fee and engagement order (saved before) are confirmed for it
+   * alone. It then goes on by itself like any other (modules/batches/start.ts); the batches of its course wait for their own.
+   */
+  async configure(who: By, id: string) {
+    return transaction(async (tx) => {
+      const b = await one<{ name: string | null; status: string; source: string; configured_at: Date | null }>(
+        'SELECT name, status, source, configured_at FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+        [id],
+        tx,
+      );
+      if (!b) throw AppError.notFound('Batch not found');
+      if (b.status !== 'DRAFT' || b.source !== 'API') throw AppError.state('Only a started batch that waits for its approval is configured here.');
+      if (!b.configured_at) {
+        await tx.query('UPDATE batches SET configured_at = now(), configured_by = $2, updated_at = now(), updated_by = $2 WHERE id = $1', [id, who.id]);
+        await audit(tx, who, { action: 'batch.configure', entity: 'batch', recordId: id, before: { configured_at: null }, after: { configured: true }, reason: 'Configured in Started Courses' });
+      }
+      return { name: b.name };
+    });
+  },
+
+  /* Where a batch stands after it was configured: started, or what it still waits for. */
+  async standing(id: string): Promise<{ started: boolean; needs: Need[]; status: string }> {
+    const b = (await one<WaitingBatch & { started: boolean }>(`SELECT ${WAITING_COLUMNS}, ${hasTerms('b')} AS started FROM batches b WHERE b.id = $1`, [id]))!;
+    return { started: b.started, status: b.status, needs: b.started ? [] : await needsOf(database(), b) };
   },
 };
