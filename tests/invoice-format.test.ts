@@ -81,7 +81,11 @@ describe('the engagement order of one batch', () => {
     await t.db.query("UPDATE batches SET source = 'API', external_id = 'IPP-T-2', external_code = 'IPP-T-2', external_started_at = now() WHERE id = $1", [batchId]);
     const row = ((await t.as('super').get('/lobby?state=WAITING')).body.data as { id: string }[]).find((b) => b.id === batchId);
     expect(row).toMatchObject({ engagement_order: null, client_engagement_order: null, suggested_engagement_order: 'TEST/WO/02 dated 05/12/2026', suggested_from: 'LAST_BATCH' });
+    /* The batch form asks the same. */
+    expect((await t.as('super').get('/batches/engagement-order')).body.data).toEqual({ order: 'TEST/WO/02 dated 05/12/2026', from: 'LAST_BATCH' });
     expect((await t.as('super').put(`/clients/${clientId}`, { ...CLIENT, engagement_order: 'TEST/WO/01 dated 01/12/2026' })).status).toBe(200);
+    expect((await t.as('super').get(`/batches/engagement-order?client_id=${clientId}`)).body.data).toEqual({ order: 'TEST/WO/01 dated 01/12/2026', from: 'CLIENT' });
+    expect((await t.as('super').get('/batches/engagement-order?client_id=nope')).status).toBe(422);
   });
 });
 

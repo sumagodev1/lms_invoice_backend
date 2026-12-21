@@ -92,6 +92,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | Method | Path | Permission | What it does |
 |---|---|---|---|
 | GET | `/batches` | `batches.view` | Batches, newest start date first, with their milestones in short |
+| GET | `/batches/engagement-order` | `batches.view` | The engagement order to fill in for a batch of this client (none = the default client): the client's, else the last one entered |
 | GET | `/batches/:id` | `batches.view` | One batch: its terms, milestones and open API differences |
 | POST | `/batches` | `batches.create` | Creates a batch by hand (manual fallback when the API is not available); it starts as a draft |
 | PATCH | `/batches/:id` | `batches.edit` | Changes a batch. After approval only the name, centre, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason |

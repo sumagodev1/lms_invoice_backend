@@ -7,6 +7,8 @@ import { amount, flag, hasChange, idParams, isoDate, NO_CHANGE, optionalText, pa
 import { batchMilestonesService } from './batch-milestones.service';
 import { followUp } from './start';
 import { batchesService, conflictsService } from './batches.service';
+import { suggestedOrder } from './engagement';
+import { database } from '../../db/database';
 
 /* Batch management (PRD §4), a batch's milestones (§19) and the review of API differences (§4.6). */
 export const batchesApi = new Api('Batches');
@@ -60,6 +62,17 @@ batchesApi.get(
     const r = await batchesService.list(c.query);
     ok(c.res, r.data, undefined, r.meta);
   },
+);
+
+batchesApi.get(
+  '/batches/engagement-order',
+  {
+    auth: 'user',
+    can: 'batches.view',
+    summary: 'The engagement order to fill in for a batch of this client (none = the default client): the client\'s, else the last one entered',
+    query: z.object({ client_id: uuid.optional() }).strict(),
+  },
+  async (c) => ok(c.res, await suggestedOrder(database(), c.query.client_id ?? null)),
 );
 
 batchesApi.get(
