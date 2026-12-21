@@ -83,6 +83,48 @@ const batchOf = (db: Db, id: string) =>
 const snapshotOf = (db: Db, id: string) =>
   one<{ terms: Terms; revision: number }>('SELECT terms, revision FROM batch_financial_snapshots WHERE id = $1', [id], db).then((s) => s!);
 
+/*
+ * The references the tax invoice prints (OPEN_QUESTIONS Q-66): the Engagement Order (the batch's own, else its client's) and the
+ * Batch-wise Order with its date (the client's order entered on the batch, else the PO issued here). With the setting
+ * invoice_references_required, none of them may be empty when an invoice is issued: Generate invoice asks for them.
+ */
+export async function invoiceReferences(db: Db, b: BatchRow) {
+  const client = await one<{ engagement_order: string | null }>(
+    'SELECT engagement_order FROM clients WHERE is_active AND (id = $1 OR ($1::uuid IS NULL AND is_default)) ORDER BY is_default LIMIT 1',
+    [b.client_id],
+    db,
+  );
+  const po = await one<{ number: string; date: string }>("SELECT po_number AS number, po_date AS date FROM purchase_orders WHERE batch_id = $1 AND status = 'ISSUED'", [b.id], db);
+  return {
+    engagement_order: b.engagement_order,
+    client_engagement_order: client?.engagement_order ?? null,
+    client_po_number: b.client_po_number,
+    client_po_date: b.client_po_date ?? null,
+    purchase_order: po,
+    required: (await getSettings(db)).invoice_references_required,
+  };
+}
+
+/* What the invoice would print empty among its references. */
+function referencesMissing(engagement: string | null | undefined, po: PoReference | null) {
+  const missing: { field: string; message: string }[] = [];
+  if (!engagement?.trim()) missing.push({ field: 'body.engagement_order', message: 'Enter the Engagement Order: it is printed on the invoice' });
+  if (!po?.number?.trim()) missing.push({ field: 'body.client_po_number', message: 'Enter the Batch-wise Order number: it is printed on the invoice' });
+  if (!po?.date) missing.push({ field: 'body.client_po_date', message: 'Enter the date of the Batch-wise Order: it is printed on the invoice' });
+  return missing;
+}
+
+/* What may be changed in Generate invoice, just before the invoice is issued (OPEN_QUESTIONS Q-66). */
+export interface InvoiceChanges {
+  quantity?: number;
+  client_po_number?: string | null;
+  client_po_date?: string | null;
+  engagement_order?: string | null;
+  reason?: string;
+}
+const REFERENCES = ['client_po_number', 'client_po_date', 'engagement_order'] as const;
+const REFERENCE_NAME = { client_po_number: 'the Batch-wise Order number', client_po_date: 'the date of the Batch-wise Order', engagement_order: 'the Engagement Order' } as const;
+
 /* The quantity a milestone may be invoiced on without the permission to exceed it (PRD §9.5.8). */
 const quantityLimit = (b: Pick<BatchRow, 'batch_quantity' | 'approved_quantity'>) =>
   b.approved_quantity && b.approved_quantity > 0 ? b.approved_quantity : b.batch_quantity;
@@ -249,6 +291,57 @@ export interface GridQuery {
   milestone_status?: string;
 }
 
+/* A new invoice quantity, with its log row and audit row (PRD §9): in Change the count, or in Generate invoice. */
+async function changeCount(tx: Db, who: By, m: MilestoneRow, b: BatchRow, quantity: number, reason: string, mayExceed: boolean) {
+  if (b.status !== 'APPROVED') throw AppError.state('Only the milestones of an approved batch can be changed.');
+  const limit = quantityLimit(b);
+  const exceeds = quantity > limit;
+  if (exceeds && !mayExceed)
+    throw AppError.forbidden(`The quantity is above the approved limit of ${limit}. Exceeding it needs the permission "Exceed the approved quantity".`);
+  const snap = await snapshotOf(tx, m.snapshot_id);
+  const { before, after } = await logCount(tx, who, m, b, snap.terms, quantity, reason);
+  await tx.query(
+    "UPDATE batch_milestones SET invoice_quantity = $2, invoice_quantity_source = 'MANUAL', updated_at = now(), updated_by = $3 WHERE id = $1",
+    [m.id, quantity, who.id],
+  );
+  await audit(tx, who, {
+    action: 'milestone.invoice_quantity',
+    entity: 'batch_milestone',
+    recordId: m.id,
+    reason,
+    before: { invoice_quantity: m.invoice_quantity, taxable: before.taxable, total: before.total },
+    after: { invoice_quantity: quantity, taxable: after.taxable, total: after.total, exceeds_limit: exceeds },
+  });
+}
+
+/*
+ * The changes of Generate invoice, in the transaction that issues it. A reason is needed for a new student count (PRD §9.5) and
+ * for a reference that replaces another; one entered where there was none says where it came from.
+ */
+async function applyChanges(tx: Db, who: By, m: MilestoneRow, b: BatchRow, c: InvoiceChanges, mayExceed: boolean) {
+  const fields = REFERENCES.filter((k) => c[k] !== undefined && (c[k] ?? null) !== (b[k] ?? null));
+  const recount = c.quantity !== undefined && c.quantity !== m.invoice_quantity;
+  const replaced = fields.filter((k) => b[k] != null);
+  if (!c.reason && (recount || replaced.length))
+    throw AppError.validation([{ field: 'body.reason', message: recount ? 'Give the reason for the new student count' : `Give the reason for changing ${REFERENCE_NAME[replaced[0]!]}` }]);
+  const reason = c.reason ?? `Entered before the invoice of ${m.code} was generated`;
+  if (fields.length) {
+    await tx.query(
+      `UPDATE batches SET ${fields.map((k, i) => `${k} = $${i + 2}`).join(', ')}, updated_at = now(), updated_by = $${fields.length + 2} WHERE id = $1`,
+      [b.id, ...fields.map((k) => c[k] ?? null), who.id],
+    );
+    await audit(tx, who, {
+      action: 'batch.update',
+      entity: 'batch',
+      recordId: b.id,
+      before: Object.fromEntries(fields.map((k) => [k, b[k] ?? null])),
+      after: Object.fromEntries(fields.map((k) => [k, c[k] ?? null])),
+      reason,
+    });
+  }
+  if (recount) await changeCount(tx, who, m, b, c.quantity!, reason, mayExceed);
+}
+
 export const invoicesService = {
   /*
    * The course-wise invoicing grid (PRD §8): a row per batch of a course, with its milestones as configured. A milestone without an
@@ -344,6 +437,7 @@ export const invoicesService = {
         placement_threshold: m.placement_threshold,
       },
       batch: { id: b.id, name: b.name, status: b.status, start_date: b.start_date, end_date: b.end_date, client_po_number: b.client_po_number },
+      references: await invoiceReferences(dbx, b),
       program: t.program,
       course: t.course,
       annexure: { id: t.annexure.id, code: t.annexure.code, name: t.annexure.name, workflow: t.annexure.workflow },
@@ -399,29 +493,11 @@ export const invoicesService = {
     return transaction(async (tx) => {
       const m = await lockMilestone(tx, milestoneId);
       const b = await batchOf(tx, m.batch_id);
-      if (b.status !== 'APPROVED') throw AppError.state('Only the milestones of an approved batch can be changed.');
       const issued = await one<{ invoice_number: string }>("SELECT invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'ISSUED'", [m.id], tx);
       if (issued)
         throw AppError.state(`Invoice ${issued.invoice_number} has been issued on this quantity and is not changed. Cancel it with a reason, then change the quantity and issue a replacement.`);
       if (m.invoice_quantity === quantity) throw AppError.state('The invoice quantity is already this.');
-      const limit = quantityLimit(b);
-      const exceeds = quantity > limit;
-      if (exceeds && !mayExceed)
-        throw AppError.forbidden(`The quantity is above the approved limit of ${limit}. Exceeding it needs the permission "Exceed the approved quantity".`);
-      const snap = await snapshotOf(tx, m.snapshot_id);
-      const { before, after } = await logCount(tx, who, m, b, snap.terms, quantity, reason);
-      await tx.query(
-        "UPDATE batch_milestones SET invoice_quantity = $2, invoice_quantity_source = 'MANUAL', updated_at = now(), updated_by = $3 WHERE id = $1",
-        [m.id, quantity, who.id],
-      );
-      await audit(tx, who, {
-        action: 'milestone.invoice_quantity',
-        entity: 'batch_milestone',
-        recordId: m.id,
-        reason,
-        before: { invoice_quantity: m.invoice_quantity, taxable: before.taxable, total: before.total },
-        after: { invoice_quantity: quantity, taxable: after.taxable, total: after.total, exceeds_limit: exceeds },
-      });
+      await changeCount(tx, who, m, b, quantity, reason, mayExceed);
       await refreshBatch(tx, b.id);
       return invoicesService.milestoneDetails(m.id, tx);
     });
@@ -430,14 +506,19 @@ export const invoicesService = {
   /* ── Generate (PRD §21 step 8) ────────────────────────────────────────────────────────────────────────────────────── */
   /* `who` null: issued by the scheduled job, for an Annexure with automatic invoices; it is then mailed to the Annexure's addresses.
      `expectedTotal`: the total the user saw; if a quantity was changed since, nothing is issued and they are told. */
-  async generate(who: By | null, milestoneId: string, expectedTotal?: string) {
+  async generate(who: By | null, milestoneId: string, expectedTotal?: string, changes?: InvoiceChanges, mayExceed = false) {
     let savedKey: string | null = null;
     try {
       return await transaction(async (tx) => {
         const locked = await lockMilestone(tx, milestoneId);
-        const b = await batchOf(tx, locked.batch_id);
+        let b = await batchOf(tx, locked.batch_id);
         const issued = await one<{ invoice_number: string }>("SELECT invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'ISSUED'", [milestoneId], tx);
         if (issued) throw AppError.duplicate(`Invoice ${issued.invoice_number} is already issued for this milestone.`);
+        /* What the user changed in Generate invoice: saved with the invoice, or not at all. */
+        if (who && changes) {
+          await applyChanges(tx, who, locked, b, changes, mayExceed);
+          b = await batchOf(tx, locked.batch_id);
+        }
         /* Every condition again, now (BR-11): the stored status may be older than the last change. */
         await refreshBatch(tx, b.id);
         const m = (await one<MilestoneRow>(`${MILESTONE} WHERE m.id = $1`, [milestoneId], tx))!;
@@ -454,6 +535,10 @@ export const invoicesService = {
         const buyer = await invoiceBuyer(tx, b.client_id);
         const annexure = (await one<{ name: string; invoice_description: string; auto_invoice: boolean; invoice_mail_to: string[] }>('SELECT name, invoice_description, auto_invoice, invoice_mail_to FROM annexure_types WHERE id = $1', [b.annexure_type_id], tx))!;
         const settings = await getSettings(tx);
+        /* Q-66: no invoice with an empty reference; an automatic one waits, and its notification says what is missing. */
+        const po = await poReference(tx, b);
+        const missing = settings.invoice_references_required ? referencesMissing(b.engagement_order || buyer.engagement_order, po) : [];
+        if (missing.length) throw AppError.validation(missing, 'The invoice needs its references before it is issued (Generate invoice asks for them)');
         const date = today();
         const dueDate = addDays(date, m.payment_terms_days ?? settings.payment_terms_days);
         const replaced = await one<{ id: string; invoice_number: string }>(
@@ -477,7 +562,7 @@ export const invoicesService = {
           milestone: m,
           seller,
           buyer,
-          po: await poReference(tx, b),
+          po,
           sacCode: await sacCodeOf(tx, snap.terms.course.id),
           termsAndConditions: settings.invoice_terms,
           footer: settings.invoice_footer,

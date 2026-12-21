@@ -49,6 +49,9 @@ export const SETTINGS = {
   /* Q-65: a started batch waits until a person configures it, even when its course has a fee (false = the fee of the course
      starts its later batches by themselves). */
   configure_each_batch: z.boolean(),
+  /* Q-66: an invoice is issued only with its Engagement Order and Batch-wise Order (number and date); Generate invoice asks for
+     what is empty (false = printed empty). */
+  invoice_references_required: z.boolean(),
 } as const;
 
 export type Settings = { [K in keyof typeof SETTINGS]: z.infer<(typeof SETTINGS)[K]> };
@@ -69,6 +72,7 @@ const DEFAULTS: Settings = { upcoming_window_days: 30, payment_terms_days: 30, i
   payment_modes: ['NEFT', 'RTGS', 'IMPS', 'UPI', 'CHEQUE', 'DEMAND_DRAFT', 'OTHER'],
   payment_allow_overpayment: false,
   configure_each_batch: true,
+  invoice_references_required: true,
 };
 
 export async function getSettings(db?: Db): Promise<Settings> {

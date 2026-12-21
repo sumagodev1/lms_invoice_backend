@@ -47,6 +47,9 @@ export async function createTestContext(): Promise<TestContext> {
   setToday('2026-12-18');
   const db = process.env.TEST_DATABASE === 'postgres' ? await postgresSchema() : await pgliteDatabase();
   await migrate(db);
+  /* Most tests are about something else than the references an invoice prints: there they may be empty. With the default (on),
+     tests/invoice-references.test.ts. */
+  await db.query("INSERT INTO settings (key, value) VALUES ('invoice_references_required', 'false') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
   useDatabase(db);
   const app = createApp();
   const hash = await hashPassword(TEST_PASSWORD);

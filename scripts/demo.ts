@@ -98,7 +98,7 @@ async function main() {
     gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A', bank_name: 'Demo Bank', bank_account_name: 'Demo Training Services Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'DEMO0000001', bank_branch: 'Example Road, Pune',
     email: 'accounts@example.com', phone: '000-0000000', signatory_name: 'A. Signatory', signatory_designation: 'Director',
   });
-  await call('super', 'POST', '/clients', { name: 'Demo Client Department', billing_address: '2 Sample Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5', buyer_name: 'Finance Officer', vendor_code: 'V-1001' });
+  await call('super', 'POST', '/clients', { name: 'Demo Client Department', billing_address: '2 Sample Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5', buyer_name: 'Finance Officer', vendor_code: 'V-1001', engagement_order: 'DEMO/WO/2026-27/01 dated 01/12/2026' });
   await call('super', 'POST', '/clients', { name: 'Demo Client (Gujarat)', billing_address: '3 Sample Street, Ahmedabad 380001', state: 'Gujarat', state_code: '24' });
 
   const programs: Record<string, string> = {};
@@ -202,7 +202,7 @@ async function main() {
 
   /* FSD-007: a cancelled invoice and its replacement; M3 not payable. */
   on(-30);
-  const fsd7 = await batch('FSD', 'FSD-007', 1, 15, -30, 5, { client_po_number: 'CPO-7781' });
+  const fsd7 = await batch('FSD', 'FSD-007', 1, 15, -30, 5, { client_po_number: 'CPO-7781', client_po_date: day(-31) });
   await approve(fsd7);
   await verify(fsd7, 'COMMENCEMENT', -30);
   const fsd71 = await milestone(fsd7, 'M1');

@@ -160,7 +160,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | PATCH | `/batch-milestones/:id/invoice-quantity` | `invoices.update_quantity` | Changes a milestone's invoice quantity with a reason (before its invoice is issued); amounts and GST are recalculated |
 | GET | `/batch-milestones/:id/quantity-preview` | `invoices.update_quantity` | What the milestone would be invoiced at on another quantity: taxable amount, GST and total. Saves nothing |
 | GET | `/batch-milestones/:id/quantity-history` | `invoices.view` | Every change of the invoice quantity of a milestone |
-| POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again |
+| POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66) |
 | GET | `/invoices` | `invoices.view` | Invoices (invoice history), newest first, with what was received and the totals of the filter |
 | GET | `/invoices/:id` | `invoices.view` | One invoice with everything it prints |
 | POST | `/invoices/:id/mail` | `invoices.generate` | Mails an issued invoice with its PDF to the addresses configured for its Annexure (within a minute) |

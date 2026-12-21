@@ -3,7 +3,8 @@ import { MILESTONE_STATUSES } from '../../domain/milestones/types';
 import { Api, by } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { created, ok } from '../../http/respond';
-import { idParams, isoDate, paging, positiveInt, reason, uuid } from '../../http/schemas';
+import { AppError } from '../../http/errors';
+import { idParams, isoDate, optionalText, paging, positiveInt, reason, uuid } from '../../http/schemas';
 import { invoicesService } from './invoices.service';
 
 /* Batch-wise invoicing grid (PRD §8), milestone details and invoice quantity (§8.6, §9), invoices (§7, §10, §17). */
@@ -87,14 +88,30 @@ invoicesApi.post(
   {
     auth: 'user',
     can: 'invoices.generate',
-    summary: "Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again",
+    summary:
+      "Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66)",
     status: 201,
     params: idParams,
     notFound: 'Milestone not found',
-    /* The total the user was shown: refused (409) when it is no longer that. */
-    body: z.object({ expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00').optional() }).strict(),
+    body: z
+      .object({
+        /* The total the user was shown: refused (409) when it is no longer that. */
+        expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00').optional(),
+        quantity: positiveInt('Invoice quantity').optional(),
+        client_po_number: optionalText('Batch-wise Order number', 60).optional(),
+        client_po_date: isoDate('Batch-wise Order date').nullable().optional(),
+        engagement_order: optionalText('Engagement Order', 200).optional(),
+        /* Needed for a new student count, or a reference that replaces another. */
+        reason: reason.optional(),
+      })
+      .strict(),
   },
-  async (c) => created(c.res, await invoicesService.generate(by(c), c.params.id, c.body.expected_total), 'Invoice generated'),
+  async (c) => {
+    const { expected_total, ...changes } = c.body;
+    const user = userOf(c.res);
+    if (changes.quantity !== undefined && !can(user, 'invoices.update_quantity')) throw AppError.forbidden('Changing the student count needs the permission to update invoice quantities.');
+    created(c.res, await invoicesService.generate(by(c), c.params.id, expected_total, changes, can(user, 'invoices.exceed_quantity')), 'Invoice generated');
+  },
 );
 
 invoicesApi.get(
