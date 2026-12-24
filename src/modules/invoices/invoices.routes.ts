@@ -68,13 +68,13 @@ invoicesApi.get(
   '/batch-milestones/:id/quantity-preview',
   {
     auth: 'user',
-    can: 'invoices.update_quantity',
-    summary: 'What the milestone would be invoiced at on another quantity: taxable amount, GST and total. Saves nothing',
+    can: ['invoices.update_quantity', 'invoices.generate'],
+    summary: 'What the milestone would be invoiced at on another quantity, or for another client: taxable amount, GST and total. Saves nothing',
     params: idParams,
     notFound: 'Milestone not found',
-    query: z.object({ quantity: z.coerce.number().pipe(positiveInt('Invoice quantity')) }).strict(),
+    query: z.object({ quantity: z.coerce.number().pipe(positiveInt('Invoice quantity')), client_id: uuid.optional() }).strict(),
   },
-  async (c) => ok(c.res, await invoicesService.quantityPreview(c.params.id, c.query.quantity)),
+  async (c) => ok(c.res, await invoicesService.quantityPreview(c.params.id, c.query.quantity, c.query.client_id)),
 );
 
 invoicesApi.get(
@@ -89,7 +89,7 @@ invoicesApi.post(
     auth: 'user',
     can: 'invoices.generate',
     summary:
-      "Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66)",
+      "Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The client billed, the student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66)",
     status: 201,
     params: idParams,
     notFound: 'Milestone not found',
@@ -98,6 +98,7 @@ invoicesApi.post(
         /* The total the user was shown: refused (409) when it is no longer that. */
         expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00').optional(),
         quantity: positiveInt('Invoice quantity').optional(),
+        client_id: uuid.optional(),
         client_po_number: optionalText('Batch-wise Order number', 60).optional(),
         client_po_date: isoDate('Batch-wise Order date').nullable().optional(),
         engagement_order: optionalText('Engagement Order', 200).optional(),
@@ -147,21 +148,6 @@ invoicesApi.get(
   '/invoices/:id',
   { auth: 'user', can: 'invoices.view', summary: 'One invoice with everything it prints', params: idParams, notFound: 'Invoice not found' },
   async (c) => ok(c.res, await invoicesService.get(c.params.id)),
-);
-
-invoicesApi.post(
-  '/invoices/:id/mail',
-  {
-    auth: 'user',
-    can: 'invoices.generate',
-    summary: 'Mails an issued invoice with its PDF to the addresses configured for its Annexure (within a minute)',
-    params: idParams,
-    notFound: 'Invoice not found',
-  },
-  async (c) => {
-    const r = await invoicesService.mail(by(c), c.params.id);
-    ok(c.res, r, `The invoice is being mailed to ${r.to.join(', ')}`);
-  },
 );
 
 invoicesApi.get(

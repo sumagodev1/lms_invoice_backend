@@ -6,7 +6,6 @@ import { violated } from '../../http/middleware';
 import { created, ok } from '../../http/respond';
 import { flag, hasChange, idParams, NO_CHANGE, optionalText, text, uuid } from '../../http/schemas';
 import { audit, changes } from '../../lib/audit';
-import { mailConfigured } from '../../lib/mailer';
 import { copyTerms } from './milestones.service';
 import { workflowOf } from '../../domain/invoicing';
 import { descriptionProblem, placementOnly, type AnnexureRules } from '../../domain/invoicing/rules';
@@ -30,11 +29,6 @@ interface AnnexureRow {
   is_active: boolean;
   rules: AnnexureRules;
   invoice_description: string;
-  auto_invoice: boolean;
-  invoice_mail_to: string[];
-  reminder_days: number | null;
-  /* Milestones nothing blocks and that never had an invoice: automatic invoices would issue these now. */
-  ready_milestones: number;
   active_milestone_sets: number;
   batches: number;
   /* Why it cannot be deleted; null: it can. */
@@ -56,9 +50,6 @@ const DELETE_PROBLEM = `CASE
     END`;
 
 const SELECT = `SELECT t.id, t.code, t.name, t.description, t.workflow, t.is_active, t.rules, t.invoice_description,
-    t.auto_invoice, t.invoice_mail_to, t.reminder_days,
-    (SELECT count(*) FROM batch_milestones m JOIN batches b ON b.id = m.batch_id WHERE b.annexure_type_id = t.id AND b.status = 'APPROVED'
-       AND b.deleted_at IS NULL AND m.can_generate AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.milestone_id = m.id))::int AS ready_milestones,
     (SELECT count(*) FROM milestone_config_sets s WHERE s.annexure_type_id = t.id AND s.status = 'ACTIVE')::int AS active_milestone_sets,
     (SELECT count(*) FROM batches b WHERE b.annexure_type_id = t.id AND b.deleted_at IS NULL)::int AS batches,
     ${DELETE_PROBLEM} AS delete_problem
@@ -104,7 +95,7 @@ annexuresApi.get(
     can: ['annexure_config.view', 'batches.view', 'financial_config.view', 'milestone_config.view'],
     summary: 'The Annexure types',
   },
-  async ({ res }) => ok(res, await read('ORDER BY t.code'), undefined, { mail_configured: mailConfigured() }),
+  async ({ res }) => ok(res, await read('ORDER BY t.code')),
 );
 
 /* ANNEXURE_3 from "Annexure 3"; a number is added when the code is taken. */
@@ -157,7 +148,7 @@ annexuresApi.patch(
   {
     auth: 'user',
     can: 'annexure_config.configure',
-    summary: 'Changes an Annexure type: name, description, status, the rules on its milestones, the wording on the invoice, automatic invoices with their mail addresses, reminders',
+    summary: 'Changes an Annexure type: name, description, status, the rules on its milestones, the wording on the invoice',
     params: idParams,
     notFound: 'Annexure type not found',
     body: z
@@ -170,12 +161,6 @@ annexuresApi.patch(
           const message = descriptionProblem(v);
           if (message) ctx.addIssue({ code: 'custom', message });
         }),
-        auto_invoice: flag('auto_invoice'),
-        invoice_mail_to: z
-          .array(z.string().trim().toLowerCase().email('Enter valid mail addresses').max(200))
-          .max(10, 'At most 10 mail addresses')
-          .transform((list) => [...new Set(list)]),
-        reminder_days: z.number().int('Reminder days must be a whole number').min(0, 'Reminder days cannot be negative').max(90, 'At most 90 days').nullable(),
       })
       .partial()
       .strict()
@@ -187,7 +172,7 @@ annexuresApi.patch(
       if (!before) throw AppError.notFound('Annexure type not found');
       await tx.query(
         `UPDATE annexure_types SET name = $2, description = $3, is_active = $4, rules = $5::jsonb, invoice_description = $6,
-           auto_invoice = $8, invoice_mail_to = $9::jsonb, reminder_days = $10, updated_at = now(), updated_by = $7
+           updated_at = now(), updated_by = $7
          WHERE id = $1`,
         [
           c.params.id,
@@ -197,9 +182,6 @@ annexuresApi.patch(
           json(c.body.rules ?? before.rules),
           c.body.invoice_description ?? before.invoice_description,
           by(c).id,
-          c.body.auto_invoice ?? before.auto_invoice,
-          json(c.body.invoice_mail_to ?? before.invoice_mail_to),
-          c.body.reminder_days === undefined ? before.reminder_days : c.body.reminder_days,
         ],
       );
       const after = (await read('WHERE t.id = $1', [c.params.id], tx))[0]!;

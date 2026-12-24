@@ -58,7 +58,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 |---|---|---|---|
 | GET | `/annexure-types` | `annexure_config.view` or `batches.view` or `financial_config.view` or `milestone_config.view` | The Annexure types |
 | POST | `/annexure-types` | `annexure_config.configure` | Adds an Annexure: empty, or like another one, whose rules, wording and payment terms (as a draft) it then starts with |
-| PATCH | `/annexure-types/:id` | `annexure_config.configure` | Changes an Annexure type: name, description, status, the rules on its milestones, the wording on the invoice, automatic invoices with their mail addresses, reminders |
+| PATCH | `/annexure-types/:id` | `annexure_config.configure` | Changes an Annexure type: name, description, status, the rules on its milestones, the wording on the invoice |
 | DELETE | `/annexure-types/:id` | `annexure_config.delete` | Deletes an Annexure nothing was ever made with, and its payment terms; any other one can only be switched off |
 
 ## Configuration: milestones
@@ -159,12 +159,11 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/invoicing/batches` | `invoices.view` | The invoicing grid: course, dates and milestones (from configuration) of each batch, with what each would be invoiced at, its invoice, and who last changed its student count |
 | GET | `/batch-milestones/:id/details` | `invoices.view` | Milestone details: quantities, fee, amounts, invoice, payments, eligibility, approval and quantity history |
 | PATCH | `/batch-milestones/:id/invoice-quantity` | `invoices.update_quantity` | Changes a milestone's invoice quantity with a reason (before its invoice is issued); amounts and GST are recalculated |
-| GET | `/batch-milestones/:id/quantity-preview` | `invoices.update_quantity` | What the milestone would be invoiced at on another quantity: taxable amount, GST and total. Saves nothing |
+| GET | `/batch-milestones/:id/quantity-preview` | `invoices.update_quantity` or `invoices.generate` | What the milestone would be invoiced at on another quantity, or for another client: taxable amount, GST and total. Saves nothing |
 | GET | `/batch-milestones/:id/quantity-history` | `invoices.view` | Every change of the invoice quantity of a milestone |
-| POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66) |
+| POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The client billed, the student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66) |
 | GET | `/invoices` | `invoices.view` | Invoices (invoice history), newest first, with what was received and the totals of the filter |
 | GET | `/invoices/:id` | `invoices.view` | One invoice with everything it prints |
-| POST | `/invoices/:id/mail` | `invoices.generate` | Mails an issued invoice with its PDF to the addresses configured for its Annexure (within a minute) |
 | GET | `/invoices/:id/download` | `invoices.download` | The Tax Invoice PDF exactly as it was issued |
 | GET | `/invoices/:id/logo` | `invoices.view` | The logo printed on an invoice, as it was when it was issued |
 | POST | `/invoices/:id/cancel` | `invoices.cancel` | Cancels an invoice with a reason (kept with its number and PDF); the milestone can then be invoiced again (a replacement) |
@@ -218,7 +217,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/company/logo` | `settings.configure` | Sets the logo printed on new invoices (PNG or JPG, at most 2 MB) |
 | DELETE | `/company/logo` | `settings.configure` | Removes the logo (from new invoices) |
 | GET | `/company/logo` | `settings.view` | The logo of the company |
-| GET | `/clients` | `settings.view` or `batches.view` | Clients (Bill To), the default first |
+| GET | `/clients` | `settings.view` or `batches.view` or `invoices.generate` | Clients (Bill To), the default first |
 | POST | `/clients` | `settings.configure` | Adds a client (the first one becomes the default) |
 | GET | `/clients/:id` | `settings.view` or `batches.view` | One client |
 | PUT | `/clients/:id` | `settings.configure` | Replaces a client (invoices already issued keep what they printed) |
@@ -250,7 +249,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 
 | Method | Path | Permission | What it does |
 |---|---|---|---|
-| GET | `/notifications` | Any signed-in user | The notifications and reminders the signed-in user may see, newest first |
+| GET | `/notifications` | Any signed-in user | The notifications the signed-in user may see, newest first |
 | GET | `/notifications/unread` | Any signed-in user | How many notifications the signed-in user has not read |
 | POST | `/notifications/read` | Any signed-in user | Marks notifications as read by the signed-in user: those given, or all |
 

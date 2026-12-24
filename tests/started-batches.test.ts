@@ -125,6 +125,7 @@ describe('a batch that has started in IPP', () => {
     expect(await inLobby('IPP batch 1')).toBeUndefined();
     /* From then on it is listed as configured, by the system. */
     expect((await t.as('super').get('/lobby?state=CONFIGURED')).body.data).toEqual([expect.objectContaining({ id: b.id, state: 'CONFIGURED', needs: [], external_code: 'IPP-B-0001' })]);
+    expect((await t.as('super').get('/invoicing/batches?search=ipp-b-0001')).body.data).toEqual([expect.objectContaining({ id: b.id, name: b.name, external_code: 'IPP-B-0001', external_started_at: expect.any(String) })]);
     const m = await milestonesOf(t, b.id);
     expect(m.map((x) => [x.code, x.percentage, x.expected_date, x.invoice_quantity])).toEqual([['M1', '50.00', '2027-01-01', 28], ['M2', '40.00', '2027-03-31', 28], ['M3', '10.00', '2027-06-29', 28]]);
     expect((await told(b.id)).map((n) => n.kind)).toEqual(['BATCH_STARTED']);
@@ -357,6 +358,14 @@ describe('a batch that has started in IPP', () => {
   });
 });
 
+/* A user generates every invoice that can be. */
+async function issueReady(batchId: string) {
+  for (const m of (await t.db.query<{ id: string }>('SELECT id FROM batch_milestones WHERE batch_id = $1 AND can_generate ORDER BY sequence', [batchId])).rows) {
+    const r = await t.as('user').post(`/batch-milestones/${m.id}/invoices`, {});
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+  }
+}
+
 describe('any number of Annexures', () => {
   const add = (body: object, who: 'super' | 'admin' = 'super') => t.as(who).post('/annexure-types', body);
 
@@ -364,7 +373,7 @@ describe('any number of Annexures', () => {
     expect((await add({ name: 'Annexure 3' }, 'admin')).status).toBe(403);
     const r = await add({ name: 'Annexure 3', description: 'For short courses' });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    expect(r.body.data).toMatchObject({ code: 'ANNEXURE_3', workflow: 'STANDARD', rules: STANDARD_RULES, auto_invoice: false, draft_set_id: null });
+    expect(r.body.data).toMatchObject({ code: 'ANNEXURE_3', workflow: 'STANDARD', rules: STANDARD_RULES, draft_set_id: null });
     expect((await add({ name: 'annexure 3' })).status).toBe(409);
     expect((await t.as('super').patch(`/annexure-types/${r.body.data.id}`, { name: 'Annexure 1' })).status).toBe(409);
     const copy = await add({ name: 'Annexure 1 for evening batches', copy_from: await annexureId(t.db, 'ANNEXURE_1') });
@@ -387,7 +396,6 @@ describe('any number of Annexures', () => {
     });
     expect(set.status, JSON.stringify(set.body)).toBe(201);
     expect((await t.as('super').post(`/milestone-configs/${set.body.data.id}/activate`, {})).status).toBe(200);
-    expect((await t.as('super').patch(`/annexure-types/${a.id}`, { auto_invoice: true })).status).toBe(200);
     await t.as('super').put('/company', {
       name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A',
       bank_name: 'Test Bank', bank_account_name: 'Test Vendor Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'TEST0000001', bank_branch: 'Test Branch',
@@ -408,7 +416,7 @@ describe('any number of Annexures', () => {
     const on = async (day: string) => {
       setToday(day);
       await runJob(jobOf('milestone-refresh')!);
-      await runJob(jobOf('auto-invoice')!);
+      await issueReady(b.id);
     };
     try {
       await on('2026-12-31');
@@ -435,7 +443,6 @@ describe('any number of Annexures', () => {
       const last = { sequence: 2, code: 'M2', name: 'Completion', percentage: '40', eligibility_type: 'COMPLETION', eligibility_condition: 'As agreed', date_method: 'END_DATE' };
       const set = await t.as('super').post('/milestone-configs', { annexure_type_id: a.id, name: 'Terms', effective_from: '2026-11-13', items: completion ? [first, last] : [first] });
       expect((await t.as('super').post(`/milestone-configs/${set.body.data.id}/activate`, {})).status, JSON.stringify(set.body)).toBe(200);
-      await t.as('super').patch(`/annexure-types/${a.id}`, { auto_invoice: true });
       return a.id as string;
     };
     const annexures = [await make('Annexure 5', true), await make('Annexure 6', false)];
@@ -454,7 +461,7 @@ describe('any number of Annexures', () => {
     const on = async (day: string) => {
       setToday(day);
       await runJob(jobOf('milestone-refresh')!);
-      await runJob(jobOf('auto-invoice')!);
+      for (const id of ids) await issueReady(id);
     };
     try {
       /* The planned last day has gone by and nobody has ended the batches: only the first invoice. */

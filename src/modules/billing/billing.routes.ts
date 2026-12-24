@@ -106,7 +106,7 @@ billingApi.get('/company/logo', { auth: 'user', can: 'settings.view', summary: '
 /* ── Clients ───────────────────────────────────────────────────────────────────────────────────────────────────────── */
 billingApi.get(
   '/clients',
-  { auth: 'user', can: ['settings.view', 'batches.view'], summary: 'Clients (Bill To), the default first', query: listQuery },
+  { auth: 'user', can: ['settings.view', 'batches.view', 'invoices.generate'], summary: 'Clients (Bill To), the default first', query: listQuery },
   async (c) => ok(c.res, await clientsService.list(c.query)),
 );
 billingApi.post(

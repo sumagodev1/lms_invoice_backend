@@ -15,12 +15,10 @@ import { pageMeta } from '../../http/respond';
 import { audit, CHANGES_ONLY } from '../../lib/audit';
 import { addDays, today } from '../../lib/dates';
 import { inr } from '../../lib/format';
-import { mailConfigured } from '../../lib/mailer';
 import { dec } from '../../lib/money';
 import { readBytes, readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderTaxInvoice } from '../../pdf/tax-invoice';
-import { notify } from '../automation/notifications.service';
 import { endFromSql, studentsFromSql } from '../batches/source-system';
 import { invoiceBuyer, invoiceSeller } from '../billing/billing.service';
 import { paymentsOf } from '../payments/payments.query';
@@ -89,13 +87,16 @@ const snapshotOf = (db: Db, id: string) =>
  * them may be empty when an invoice is issued: Generate invoice asks for them.
  */
 export async function invoiceReferences(db: Db, b: BatchRow) {
-  const client = await one<{ engagement_order: string | null }>(
-    'SELECT engagement_order FROM clients WHERE is_active AND (id = $1 OR ($1::uuid IS NULL AND is_default)) ORDER BY is_default LIMIT 1',
+  const client = await one<{ id: string; name: string; engagement_order: string | null }>(
+    'SELECT id, name, engagement_order FROM clients WHERE is_active AND (id = $1 OR ($1::uuid IS NULL AND is_default)) ORDER BY is_default LIMIT 1',
     [b.client_id],
     db,
   );
   const po = await one<{ number: string; date: string }>("SELECT po_number AS number, po_date AS date FROM purchase_orders WHERE batch_id = $1 AND status = 'ISSUED'", [b.id], db);
   return {
+    /* The client billed; client_id only when the batch names it itself (else it is the default client). */
+    client_id: b.client_id,
+    client: client && { id: client.id, name: client.name },
     engagement_order: b.engagement_order,
     client_engagement_order: client?.engagement_order ?? null,
     client_po_number: b.client_po_number,
@@ -116,13 +117,15 @@ function referencesMissing(engagement: string | null | undefined, po: PoReferenc
 /* What may be changed in Generate invoice, just before the invoice is issued (OPEN_QUESTIONS Q-66). */
 export interface InvoiceChanges {
   quantity?: number;
+  /* The client billed: it brings the Engagement Order, and its state decides the GST (OPEN_QUESTIONS Q-72). */
+  client_id?: string;
   client_po_number?: string | null;
   client_po_date?: string | null;
   engagement_order?: string | null;
   reason?: string;
 }
-const REFERENCES = ['client_po_number', 'client_po_date', 'engagement_order'] as const;
-const REFERENCE_NAME = { client_po_number: 'the Batch-wise Order number', client_po_date: 'the date of the Batch-wise Order', engagement_order: 'the Engagement Order' } as const;
+const REFERENCES = ['client_id', 'client_po_number', 'client_po_date', 'engagement_order'] as const;
+const REFERENCE_NAME = { client_id: 'the client', client_po_number: 'the Batch-wise Order number', client_po_date: 'the date of the Batch-wise Order', engagement_order: 'the Engagement Order' } as const;
 
 /* The quantity a milestone may be invoiced on without the permission to exceed it (PRD §9.5.8). */
 const quantityLimit = (b: Pick<BatchRow, 'batch_quantity' | 'approved_quantity'>) =>
@@ -320,10 +323,16 @@ async function changeCount(tx: Db, who: By, m: MilestoneRow, b: BatchRow, quanti
 async function applyChanges(tx: Db, who: By, m: MilestoneRow, b: BatchRow, c: InvoiceChanges, mayExceed: boolean) {
   const fields = REFERENCES.filter((k) => c[k] !== undefined && (c[k] ?? null) !== (b[k] ?? null));
   const recount = c.quantity !== undefined && c.quantity !== m.invoice_quantity;
-  const replaced = fields.filter((k) => b[k] != null);
+  /* The Engagement Order of the client billed takes the place of one typed for the batch without a reason (OPEN_QUESTIONS Q-72). */
+  const ofClient = (await invoiceReferences(tx, { ...b, client_id: c.client_id ?? b.client_id })).client_engagement_order;
+  const replaced = fields.filter((k) => b[k] != null && !(k === 'engagement_order' && ofClient && c[k] === ofClient));
   if (!c.reason && (recount || replaced.length))
     throw AppError.validation([{ field: 'body.reason', message: recount ? 'Give the reason for the new student count' : `Give the reason for changing ${REFERENCE_NAME[replaced[0]!]}` }]);
   const reason = c.reason ?? `Entered before the invoice of ${m.code} was generated`;
+  if (fields.includes('client_id')) {
+    const cl = await one<{ is_active: boolean }>('SELECT is_active FROM clients WHERE id = $1', [c.client_id], tx);
+    if (!cl?.is_active) throw AppError.validation([{ field: 'body.client_id', message: cl ? 'This client is switched off' : 'Choose an existing client' }]);
+  }
   if (fields.length) {
     await tx.query(
       `UPDATE batches SET ${fields.map((k, i) => `${k} = $${i + 2}`).join(', ')}, updated_at = now(), updated_by = $${fields.length + 2} WHERE id = $1`,
@@ -338,7 +347,7 @@ async function applyChanges(tx: Db, who: By, m: MilestoneRow, b: BatchRow, c: In
       reason,
     });
   }
-  if (recount) await changeCount(tx, who, m, b, c.quantity!, reason, mayExceed);
+  if (recount) await changeCount(tx, who, m, { ...b, client_id: c.client_id ?? b.client_id }, c.quantity!, reason, mayExceed);
 }
 
 export const invoicesService = {
@@ -353,7 +362,7 @@ export const invoicesService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add("(lower(b.name) LIKE ? OR lower(c.name) LIKE ? OR lower(p.name) LIKE ? OR lower(coalesce(ce.name, '')) LIKE ?)", `%${q.search.toLowerCase()}%`);
+    if (q.search) add("(lower(b.name) LIKE ? OR lower(coalesce(b.external_code, '')) LIKE ? OR lower(c.name) LIKE ? OR lower(p.name) LIKE ? OR lower(coalesce(ce.name, '')) LIKE ?)", `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
     if (q.centre_id) add('b.centre_id = ?', q.centre_id);
@@ -375,9 +384,9 @@ export const invoicesService = {
     ))!;
     params.push(q.limit, (q.page - 1) * q.limit);
     const data = await rows<{ batch_quantity: number; approved_quantity: number | null; milestones: GridMilestone[] }>(
-      `SELECT b.id, b.name, b.status, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.annexure_type_id,
+      `SELECT b.id, b.name, b.external_code, b.status, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.annexure_type_id,
               a.code AS annexure_code, a.name AS annexure_name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
-              b.centre_id, ce.name AS centre_name, b.external_ended_at, ${endFromSql('b')} AS end_from,
+              b.centre_id, ce.name AS centre_name, b.external_started_at, b.external_ended_at, ${endFromSql('b')} AS end_from,
               coalesce((SELECT json_agg(json_build_object(
                   'id', m.id, 'sequence', m.sequence, 'code', m.code, 'name', m.name, 'percentage', m.percentage::text, 'status', m.status,
                   'can_generate', m.can_generate, 'blockers', m.blockers, 'expected_date', m.expected_date,
@@ -469,8 +478,8 @@ export const invoicesService = {
     return quantityHistory(database(), milestoneId);
   },
 
-  /* What the milestone would be invoiced at on another quantity (PRD §9.3), before it is changed. Nothing is saved. */
-  async quantityPreview(milestoneId: string, quantity: number) {
+  /* What the milestone would be invoiced at on another quantity (PRD §9.3) or for another client, before it is changed. Nothing is saved. */
+  async quantityPreview(milestoneId: string, quantity: number, clientId?: string) {
     const m = await one<MilestoneRow>(`${MILESTONE} WHERE m.id = $1`, [milestoneId]);
     if (!m) throw AppError.notFound('Milestone not found');
     const db = database();
@@ -483,7 +492,7 @@ export const invoicesService = {
       limit,
       exceeds_limit: quantity > limit,
       current: { quantity: m.invoice_quantity, ...pick(await amountsAt(db, m, b, snap.terms, m.invoice_quantity)) },
-      amounts: pick(await amountsAt(db, m, b, snap.terms, quantity)),
+      amounts: pick(await amountsAt(db, m, clientId ? { client_id: clientId } : b, snap.terms, quantity)),
     };
   },
 
@@ -503,9 +512,8 @@ export const invoicesService = {
   },
 
   /* ── Generate (PRD §21 step 8) ────────────────────────────────────────────────────────────────────────────────────── */
-  /* `who` null: issued by the scheduled job, for an Annexure with automatic invoices; it is then mailed to the Annexure's addresses.
-     `expectedTotal`: the total the user saw; if a quantity was changed since, nothing is issued and they are told. */
-  async generate(who: By | null, milestoneId: string, expectedTotal?: string, changes?: InvoiceChanges, mayExceed = false) {
+  /* `expectedTotal`: the total the user saw; if a quantity was changed since, nothing is issued and they are told. */
+  async generate(who: By, milestoneId: string, expectedTotal?: string, changes?: InvoiceChanges, mayExceed = false) {
     let savedKey: string | null = null;
     try {
       return await transaction(async (tx) => {
@@ -514,7 +522,7 @@ export const invoicesService = {
         const issued = await one<{ invoice_number: string }>("SELECT invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'ISSUED'", [milestoneId], tx);
         if (issued) throw AppError.duplicate(`Invoice ${issued.invoice_number} is already issued for this milestone.`);
         /* What the user changed in Generate invoice: saved with the invoice, or not at all. */
-        if (who && changes) {
+        if (changes) {
           await applyChanges(tx, who, locked, b, changes, mayExceed);
           b = await batchOf(tx, locked.batch_id);
         }
@@ -532,9 +540,9 @@ export const invoicesService = {
         if (snap.terms.annexure.id !== b.annexure_type_id) throw AppError.state('The Annexure type of the batch differs from its financial terms. Revise the terms first.');
         const seller = await invoiceSeller(tx);
         const buyer = await invoiceBuyer(tx, b.client_id);
-        const annexure = (await one<{ name: string; invoice_description: string; auto_invoice: boolean; invoice_mail_to: string[] }>('SELECT name, invoice_description, auto_invoice, invoice_mail_to FROM annexure_types WHERE id = $1', [b.annexure_type_id], tx))!;
+        const annexure = (await one<{ invoice_description: string }>('SELECT invoice_description FROM annexure_types WHERE id = $1', [b.annexure_type_id], tx))!;
         const settings = await getSettings(tx);
-        /* Q-66: no invoice with an empty reference; an automatic one waits, and its notification says what is missing. */
+        /* Q-66: no invoice with an empty reference. */
         const po = await poReference(tx, b);
         const missing = referencesMissing(b.engagement_order || buyer.engagement_order, po);
         if (missing.length) throw AppError.validation(missing, 'The invoice needs its references before it is issued (Generate invoice asks for them)');
@@ -545,8 +553,6 @@ export const invoicesService = {
           [m.id],
           tx,
         );
-        /* The job looked at these before the lock: a switch turned off or a cancellation in between counts. */
-        if (!who && (!annexure.auto_invoice || replaced)) throw AppError.duplicate('This milestone is not issued automatically.');
         const number = await nextNumber(tx, 'INVOICE', settings.invoice_number_format, date, async (n) => !!(await one('SELECT 1 FROM invoices WHERE invoice_number = $1', [n], tx)));
         if (number.length > INVOICE_NUMBER_MAX)
           throw AppError.state(`The next invoice number, ${number}, is longer than the ${INVOICE_NUMBER_MAX} characters GST allows. Shorten the invoice number format in the settings.`);
@@ -579,7 +585,7 @@ export const invoicesService = {
         const doc = (await one<{ id: string }>(
           `INSERT INTO documents (owner_type, owner_id, kind, file_name, mime_type, size_bytes, sha256, storage_key, uploaded_by)
            VALUES ('INVOICE', $1, 'INVOICE_PDF', $2, $3, $4, $5, $6, $7) RETURNING id`,
-          [id, `${number.replace(/[^A-Za-z0-9._-]+/g, '-')}.pdf`, PDF_MIME, saved.size, saved.sha256, saved.key, who?.id ?? null],
+          [id, `${number.replace(/[^A-Za-z0-9._-]+/g, '-')}.pdf`, PDF_MIME, saved.size, saved.sha256, saved.key, who.id],
           tx,
         ))!;
         const t = content.tax;
@@ -587,14 +593,14 @@ export const invoicesService = {
           `INSERT INTO invoices (id, invoice_number, invoice_date, due_date, batch_id, milestone_id, snapshot_id, annexure_type_id, workflow,
              company_profile_id, client_id, purchase_order_id, po_reference, milestone_code, milestone_name, percentage, quantity, unit_price,
              tax_treatment, supply_type, taxable_amount, cgst_rate, cgst_amount, sgst_rate, sgst_amount, igst_rate, igst_amount, gst_amount,
-             total_amount, content, document_id, replaces_invoice_id, created_by, auto_issued)
+             total_amount, content, document_id, replaces_invoice_id, created_by)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,
-             $27, $28, $29, $30::jsonb, $31, $32, $33, $34)`,
+             $27, $28, $29, $30::jsonb, $31, $32, $33)`,
           [
             id, number, date, dueDate, b.id, m.id, m.snapshot_id, snap.terms.annexure.id, snap.terms.annexure.workflow, seller.id, buyer.id,
             content.po?.purchase_order_id ?? null, content.po?.number ?? null, m.code, m.name, m.percentage, content.line.quantity,
             content.line.unit_price, snap.terms.financial.tax_treatment, t.supply_type, t.taxable, t.cgst_rate, t.cgst, t.sgst_rate, t.sgst,
-            t.igst_rate, t.igst, t.gst, t.total, json(content), doc.id, replaced?.id ?? null, who?.id ?? null, !who,
+            t.igst_rate, t.igst, t.gst, t.total, json(content), doc.id, replaced?.id ?? null, who.id,
           ],
         );
         await audit(tx, who, {
@@ -604,22 +610,9 @@ export const invoicesService = {
           after: {
             invoice_number: number, invoice_date: date, batch_id: b.id, milestone: m.code, workflow: snap.terms.annexure.workflow,
             quantity: content.line.quantity, taxable: t.taxable, gst: t.gst, total: t.total, replaces: replaced?.invoice_number ?? null,
-            sha256: saved.sha256, ...(who ? {} : { automatic: true }),
+            sha256: saved.sha256,
           },
         });
-        if (!who) {
-          const to = annexure.invoice_mail_to;
-          if (to.length) await queueMail(tx, null, id, to);
-          await notify(tx, {
-            kind: 'INVOICE_ISSUED',
-            key: `issued:${id}`,
-            title: `Invoice ${number} was issued automatically`,
-            body: `${b.name}, ${m.code} ${m.name}: ₹${inr(t.total)}. ${to.length ? `It goes by mail to ${to.join(', ')}.` : `No mail address is set for ${annexure.name}, so it is not mailed.`}`,
-            batchId: b.id,
-            milestoneId: m.id,
-            invoiceId: id,
-          });
-        }
         await refreshBatch(tx, b.id);
         return getInvoice(id, tx);
       });
@@ -683,26 +676,7 @@ export const invoicesService = {
     return { data, meta: { ...pageMeta(q.page, q.limit, totals.n), totals: { total: totals.total, received: totals.received, outstanding: totals.outstanding } } };
   },
 
-  get: async (id: string) => ({ ...(await getInvoice(id)), mails: await mailsOf(id) }),
-
-  /* Mails an issued invoice to the addresses configured for its Annexure (again, or for the first time). */
-  mail(who: By, id: string) {
-    return transaction(async (tx) => {
-      const inv = await one<{ status: string; invoice_number: string; name: string; invoice_mail_to: string[] }>(
-        `SELECT i.status, i.invoice_number, a.name, a.invoice_mail_to FROM invoices i JOIN annexure_types a ON a.id = i.annexure_type_id WHERE i.id = $1 FOR UPDATE OF i`,
-        [id],
-        tx,
-      );
-      if (!inv) throw AppError.notFound('Invoice not found');
-      if (inv.status !== 'ISSUED') throw AppError.state('A cancelled invoice is not mailed.');
-      if (!mailConfigured()) throw AppError.state('No mail server is set up on the server yet (SMTP_HOST and SMTP_FROM).');
-      if (!inv.invoice_mail_to.length) throw AppError.state(`No mail address is set for ${inv.name}. Enter it on the page of the Annexure.`);
-      if (await one("SELECT 1 FROM invoice_mails WHERE invoice_id = $1 AND status IN ('PENDING', 'SENDING')", [id], tx)) throw AppError.state('This invoice is already waiting to be mailed.');
-      await queueMail(tx, who, id, inv.invoice_mail_to);
-      await audit(tx, who, { action: 'invoice.mail', entity: 'invoice', recordId: id, after: { to: inv.invoice_mail_to } });
-      return { to: inv.invoice_mail_to };
-    });
-  },
+  get: (id: string) => getInvoice(id),
 
   /* The logo its PDF was printed with; a new one of the company does not change an issued invoice. */
   async logo(id: string) {
@@ -736,16 +710,6 @@ export const invoicesService = {
     return { invoice: inv, changes: log, payments: await paymentsOf(undefined, id), quantity_history: await quantityHistory(database(), inv.milestone_id) };
   },
 };
-
-const queueMail = (tx: Db, who: By | null, invoiceId: string, to: string[]) =>
-  tx.query('INSERT INTO invoice_mails (invoice_id, automatic, recipients, created_by) VALUES ($1, $2, $3::jsonb, $4)', [invoiceId, !who, json(to), who?.id ?? null]);
-
-const mailsOf = (invoiceId: string) =>
-  rows(
-    `SELECT x.id, x.automatic, x.recipients, x.status, x.attempts, x.last_error, x.sent_at, x.created_at, u.name AS created_by_name
-     FROM invoice_mails x LEFT JOIN users u ON u.id = x.created_by WHERE x.invoice_id = $1 ORDER BY x.created_at DESC`,
-    [invoiceId],
-  );
 
 async function quantityHistory(db: Db, milestoneId: string) {
   return rows(

@@ -12,7 +12,7 @@ notificationsApi.get(
   '/notifications',
   {
     auth: 'user',
-    summary: 'The notifications and reminders the signed-in user may see, newest first',
+    summary: 'The notifications the signed-in user may see, newest first',
     query: z.object({ ...paging, unread: z.enum(['true', 'false']).optional() }).strict(),
   },
   async (c) => {

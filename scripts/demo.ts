@@ -23,7 +23,6 @@ Object.assign(process.env, {
   BCRYPT_ROUNDS: '4',
   JOBS_ENABLED: 'false',
   JOBS_TICK_SECONDS: '10',
-  SMTP_HOST: '',
   RATE_LIMIT_MAX: '100000',
   AUTH_RATE_LIMIT_MAX: '1000',
 });
@@ -50,9 +49,6 @@ async function main() {
   const { issueSession } = await import('../src/lib/tokens');
   const { runJob, JOBS } = await import('../src/jobs/jobs');
   const { startScheduler } = await import('../src/jobs/scheduler');
-  const { replaceMailer } = await import('../src/lib/mailer');
-  /* No mail leaves the demo. */
-  replaceMailer(async (m) => console.log(`[demo] not really sent: "${m.subject}" to ${m.to.join(', ')}`));
 
   const db = await pgliteDatabase();
   useDatabase(db);
@@ -227,10 +223,10 @@ async function main() {
 
   /*
    * IPP, pretended: its batches that were started, as docs/IPP_REQUIREMENT_STARTED_BATCHES.md describes the answer. Annexure 3
-   * is one a user adds: 50% on the first day, 40% on the 15th day, 10% on placement, with automatic invoices.
+   * is one a user adds: 50% on the first day, 40% on the 15th day, 10% on placement.
    */
   const third = await call<Json & { rules: { milestone_types: Record<string, string[]> } }>('super', 'POST', '/annexure-types', { name: 'Annexure 3', description: '50% on the first day, 40% on the 15th day, 10% on placement' });
-  await call('super', 'PATCH', `/annexure-types/${third.id}`, { rules: { ...third.rules, milestone_types: { ...third.rules.milestone_types, COMMENCEMENT: [] } }, auto_invoice: true, invoice_mail_to: ['accounts@example.com'] });
+  await call('super', 'PATCH', `/annexure-types/${third.id}`, { rules: { ...third.rules, milestone_types: { ...third.rules.milestone_types, COMMENCEMENT: [] } } });
   const item = (sequence: number, name: string, percentage: string, over: object) => ({ sequence, code: `M${sequence}`, name, percentage, ...over });
   const terms = await call('super', 'POST', '/milestone-configs', {
     annexure_type_id: third.id, name: 'Annexure 3: payment terms', effective_from: '2026-11-13',

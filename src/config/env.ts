@@ -63,18 +63,6 @@ const schema = z.object({
   JOBS_ENABLED: flag(true),
   JOBS_TICK_SECONDS: z.coerce.number().int().min(10).default(60),
 
-  /*
-   * The mail server that sends automatic invoices. SMTP_HOST and SMTP_FROM empty = no mail is sent (invoices wait to be mailed).
-   * SMTP_SECURE: true for TLS from the start (port 465); otherwise STARTTLS, which a password requires.
-   */
-  SMTP_HOST: blank(z.string().optional()),
-  SMTP_PORT: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().positive().default(587)),
-  SMTP_SECURE: flag(false),
-  SMTP_USER: blank(z.string().optional()),
-  SMTP_PASS: blank(z.string().optional()),
-  /* Such as: Accounts <accounts@example.com> */
-  SMTP_FROM: blank(z.string().optional()),
-
   /* The first Super Admin, created by `npm run admin:create` (never overwritten). */
   ADMIN_NAME: blank(z.string().optional()),
   ADMIN_EMAIL: blank(z.string().email().optional()),

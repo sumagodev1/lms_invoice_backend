@@ -62,7 +62,6 @@ async function reset(db: Awaited<ReturnType<typeof connect>>, args: string[]) {
   const typed = yes >= 0 ? args[yes + 1] : undefined;
   const name = (await db.query<{ name: string }>('SELECT current_database() AS name')).rows[0]!.name;
   if (yes >= 0 && typed !== name) throw new Error(`--yes must be followed by the name of this database, ${name}. Nothing was changed.`);
-  const automatic = (await db.query<{ name: string }>('SELECT name FROM annexure_types WHERE auto_invoice AND is_active ORDER BY name')).rows.map((r) => r.name);
   const r = await resetTestData(db, { masters, all, apply: typed === name });
   const rows = r.removed.filter((x) => x.rows > 0);
   console.log(r.applied ? 'Removed:' : 'Would remove (nothing is changed yet):');
@@ -71,11 +70,10 @@ async function reset(db: Awaited<ReturnType<typeof connect>>, args: string[]) {
   if (all) {
     console.log(`Kept: ${KEPT_ALL[0]} (${r.kept!.join(', ')}); ${KEPT_ALL[1]}.`);
     console.log(r.applied
-      ? 'Sign in as a Super Admin and enter again what is needed: the company and its logo, clients, centres, programs and courses, the Annexures and their mail addresses, the IPP connection, the users.'
+      ? 'Sign in as a Super Admin and enter again what is needed: the company and its logo, clients, centres, programs and courses, the Annexures, the IPP connection, the users.'
       : 'Also removed: every other user, the IPP connection, PO templates, the company and its logo, and any change made to the roles, Annexures and settings.');
   } else console.log(`Kept: ${[...KEPT, ...(masters ? [] : ['programs, courses, centres, course fees, clients and the company'])].join('; ')}.`);
-  if (!masters && automatic.length)
-    console.log(`Note: started batches come back at the next synchronization, and their course fees are kept. ${automatic.join(', ')} issue(s) invoices by themselves: switch that off first, or invoices that are due are issued and mailed again within minutes.`);
+  if (!masters) console.log('Note: started batches come back at the next synchronization, and their course fees are kept.');
   if (!r.applied) console.log(`To remove it, run again with: --yes ${name}${all ? ' --all' : masters ? ' --masters' : ''}`);
 }
 

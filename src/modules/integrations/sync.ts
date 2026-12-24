@@ -8,7 +8,7 @@ import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { withJobLock } from '../../jobs/locks';
 import { audit } from '../../lib/audit';
-import { notify } from '../automation/notifications.service';
+import { notify } from '../notifications/notifications.service';
 import { advanceBatches, annexureOfCourse } from '../batches/start';
 import { refreshCounts } from '../invoices/invoices.service';
 import { centreFromThere } from '../masters/centres.service';

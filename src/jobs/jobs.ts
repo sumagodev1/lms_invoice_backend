@@ -2,7 +2,6 @@ import { database, json, one, rows } from '../db/database';
 import { refreshBatch } from '../domain/milestones/engine';
 import { today } from '../lib/dates';
 import { logger } from '../lib/logger';
-import { issueAutomaticInvoices, remind, sendInvoiceMails } from '../modules/automation/automation';
 import { advanceBatches } from '../modules/batches/start';
 import { syncDueConfigurations } from '../modules/integrations/sync';
 import { withJobLock } from './locks';
@@ -51,9 +50,6 @@ async function milestoneRefresh() {
 export const JOBS: JobDefinition[] = [
   { key: 'milestone-refresh', label: 'Refresh milestone status', everyMinutes: 60, maxSeconds: 1800, run: milestoneRefresh },
   { key: 'api-sync', label: 'Third-party API synchronization (configurations that are due)', everyMinutes: 1, maxSeconds: 3600, run: syncDueConfigurations as () => Promise<Record<string, unknown>> },
-  { key: 'auto-invoice', label: 'Issue invoices automatically (Annexures with this switched on)', everyMinutes: 1, maxSeconds: 1800, run: issueAutomaticInvoices },
-  { key: 'invoice-mail', label: 'Mail the invoices that are waiting', everyMinutes: 1, maxSeconds: 1800, run: sendInvoiceMails },
-  { key: 'reminders', label: 'Reminders of what comes up, is due or overdue', everyMinutes: 60, maxSeconds: 600, run: remind },
 ];
 
 export const jobOf = (key: string) => JOBS.find((j) => j.key === key);

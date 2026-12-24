@@ -4,7 +4,7 @@ import type { By } from '../../http/api';
 import { audit } from '../../lib/audit';
 import { displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
-import { notify } from '../automation/notifications.service';
+import { notify } from '../notifications/notifications.service';
 import { studentsFromSql } from './source-system';
 
 /*

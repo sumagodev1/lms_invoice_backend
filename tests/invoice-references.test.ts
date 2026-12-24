@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
-import { issueAutomaticInvoices } from '../src/modules/automation/automation';
 import { approvedBatch, createTestContext, NO_REFERENCES, type TestContext } from './helpers/app';
 
 /*
@@ -35,7 +34,7 @@ describe('the references of an invoice before it is issued', () => {
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId });
     const m = await firstMilestone(batchId);
     const details = (await t.as('super').get(`/batch-milestones/${m}/details`)).body.data;
-    expect(details.references).toEqual({ engagement_order: null, client_engagement_order: null, client_po_number: null, client_po_date: null, purchase_order: null });
+    expect(details.references).toEqual({ client_id: clientId, client: { id: clientId, name: 'Test Client' }, engagement_order: null, client_engagement_order: null, client_po_number: null, client_po_date: null, purchase_order: null });
     const r = await t.as('user').post(`/batch-milestones/${m}/invoices`, {});
     expect(r.status).toBe(422);
     expect(fields(r.body).sort()).toEqual(['body.client_po_date', 'body.client_po_number', 'body.engagement_order']);
@@ -82,20 +81,37 @@ describe('the references of an invoice before it is issued', () => {
     expect(history).toEqual([expect.objectContaining({ new_quantity: 20, reason: 'Eight left before the start; the order was renumbered', changed_by_name: 'Test user' })]);
   });
 
-  it('stop an automatic invoice, whose notification says what is missing', async () => {
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId });
-    await t.db.query("UPDATE annexure_types SET auto_invoice = true WHERE code = 'ANNEXURE_1'");
-    try {
-      /* This one and the batch of the first test, which still has none. */
-      expect(await issueAutomaticInvoices()).toMatchObject({ issued: 0, failed: 2 });
-      const told = ((await t.as('super').get('/notifications?limit=50')).body.data as { kind: string; batch_id: string; body: string }[]).find((n) => n.batch_id === batchId && n.kind === 'INVOICE_FAILED');
-      expect(told?.body).toContain('Enter the Batch-wise Order number: it is printed on the invoice');
-      expect(told?.body).not.toContain('Engagement Order');
-      /* Asked again, the same notification is not given twice. */
-      await issueAutomaticInvoices();
-      expect(((await t.as('super').get('/notifications?limit=50')).body.data as { batch_id: string; kind: string }[]).filter((n) => n.batch_id === batchId && n.kind === 'INVOICE_FAILED')).toHaveLength(1);
-    } finally {
-      await t.db.query("UPDATE annexure_types SET auto_invoice = false WHERE code = 'ANNEXURE_1'");
-    }
+  it('come with the client chosen: it is billed, its state decides the GST, and it stays on the batch', async () => {
+    const other = (await t.as('super').post('/clients', { ...CLIENT, name: 'Other Client', state: 'Karnataka', state_code: '29', gstin: '29BBBBB1111B1Z5', engagement_order: 'TEST/WO/29 dated 02/12/2026' })).body.data.id as string;
+    /* A batch that names no client: the default one is offered, and choosing another needs no reason. */
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_po_number: 'TEST/PO/10', client_po_date: '2026-12-06' });
+    const m = await firstMilestone(batchId);
+    expect((await t.as('user').get(`/batch-milestones/${m}/details`)).body.data).toMatchObject({ references: { client_id: null, client: { id: clientId, name: 'Test Client' } } });
+    const count = (await t.as('user').get(`/batch-milestones/${m}/details`)).body.data.quantities.invoice as number;
+    const preview = (await t.as('user').get(`/batch-milestones/${m}/quantity-preview?quantity=${count}&client_id=${other}`)).body.data;
+    expect(fields((await t.as('user').post(`/batch-milestones/${m}/invoices`, { client_id: batchId })).body)).toEqual(['body.client_id']);
+    const r = await t.as('user').post(`/batch-milestones/${m}/invoices`, { client_id: other, expected_total: preview.amounts.total });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(r.body.data.client_name).toBe('Other Client');
+    expect(r.body.data.content.buyer.engagement_order).toBe('TEST/WO/29 dated 02/12/2026');
+    expect(r.body.data.content.tax).toMatchObject({ supply_type: 'INTER_STATE', cgst: '0.00', total: preview.amounts.total });
+    const log = await t.db.query<{ before: object; after: object }>("SELECT before, after FROM audit_logs WHERE action = 'batch.update' AND record_id = $1", [batchId]);
+    expect(log.rows).toEqual([{ before: { client_id: null }, after: { client_id: other } }]);
+
+    /* One that replaces the client of the batch needs a reason; one switched off is refused. */
+    const second = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId, client_po_number: 'TEST/PO/11', client_po_date: '2026-12-06' });
+    const m2 = await firstMilestone(second.batchId);
+    const noReason = await t.as('user').post(`/batch-milestones/${m2}/invoices`, { client_id: other });
+    expect(noReason.status).toBe(422);
+    expect(JSON.stringify(noReason.body)).toContain('Give the reason for changing the client');
+    await t.db.query('UPDATE clients SET is_active = false WHERE id = $1', [other]);
+    expect(JSON.stringify((await t.as('user').post(`/batch-milestones/${m2}/invoices`, { client_id: other, reason: 'Billed to the other client' })).body)).toContain('This client is switched off');
+    /* Nothing was kept of the refused ones: it is billed to its own client, whose order replaces one typed for the batch without a reason; another order needs one. */
+    await t.db.query("UPDATE batches SET engagement_order = 'TYPED/1' WHERE id = $1", [second.batchId]);
+    expect(fields((await t.as('user').post(`/batch-milestones/${m2}/invoices`, { engagement_order: 'TYPED/2' })).body)).toEqual(['body.reason']);
+    const own = await t.as('user').post(`/batch-milestones/${m2}/invoices`, { engagement_order: 'TEST/WO/01 dated 01/12/2026' });
+    expect(own.status, JSON.stringify(own.body)).toBe(201);
+    expect(own.body.data.client_name).toBe('Test Client');
+    expect(own.body.data.content.buyer.engagement_order).toBe('TEST/WO/01 dated 01/12/2026');
   });
 });

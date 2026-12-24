@@ -48,20 +48,19 @@ files, and a reverse proxy that adds HTTPS.
    Health check: `GET /api/v1/health` (the process only; it does not query the database).
 6. On screen or through the API, before the first PO or invoice: company, client, course rates, PO template, number formats,
    users. Nothing is pre-filled with sample data.
-7. For automatic invoices: the `SMTP_…` settings in `.env` (without them mails wait), then the switch and the mail IDs on the page of
-   each Annexure. For courses started in IPP: a connection under Batch API, "Fill in the IPP settings".
+7. For courses started in IPP: a connection under Batch API, "Fill in the IPP settings".
 
 **Update:** back up, `npm ci`, `npm run build`, `npm run db:migrate:prod`, restart. Migrations only go forward and an applied one is
 never edited (its checksum is verified). To go back after a migration has run, restore the backup.
 
 **Removing test data (a test system only):** `npm run data:reset:prod` counts what would go and changes nothing. It removes
-batches, purchase orders, invoices, payments, placement verifications, mails, notifications, their stored files, the document counters (the
+batches, purchase orders, invoices, payments, placement verifications, notifications, their stored files, the document counters (the
 next invoice is 0001 again) and the audit log, and keeps users, roles, settings, Annexures, PO templates, API connections,
 programs, courses, centres, fees, clients and the company. `-- --masters` also removes programs, courses, centres, fees, clients
 and the company. `-- --all` removes everything but the Super Admin users: the other users, the IPP connection, PO templates, the
 company, and any change to the roles, Annexures and settings, which come back as on a new installation. It removes only when run
 again with `-- --yes <database name>` (add `--masters` or `--all` as above). Back up first,
-switch off automatic invoices on the Annexures, and never run it on a system with real invoices. Started batches of IPP come back
+and never run it on a system with real invoices. Started batches of IPP come back
 at the next synchronization.
 
 **Back up the database and `STORAGE_DIR` together**, and keep `SECRETS_KEY` somewhere safe. An issued PDF is stored once and never
@@ -70,6 +69,6 @@ made again: a database without its files has invoices that cannot be downloaded.
 **More than one process:** each needs the same `STORAGE_DIR` (a shared disk). The scheduled jobs lock themselves, so one run happens
 at a time. Rate limits are counted per process.
 
-**Scheduled jobs:** milestone status and reminders every 60 minutes, API sync when a configuration is due (it can also start the
-batches another system has started), and every minute the automatic invoices and their mail. Invoices are issued only for an Annexure
-whose switch is on; it is off at first. All can run again at any time: an invoice is never issued twice. Each run is a row of `job_runs`, which gains about 1,500 rows a day; old rows may be deleted.
+**Scheduled jobs:** milestone status every 60 minutes, and API sync when a configuration is due (it can also start the batches another
+system has started). Both can run again at any time. Invoices are issued only by a user. Each run is a row of `job_runs`; those older than
+90 days are deleted.
