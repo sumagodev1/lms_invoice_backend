@@ -282,7 +282,7 @@ export const milestoneConfigService = {
       const before = await getSet(id, tx);
       await tx.query(
         'UPDATE milestone_config_sets SET name = $2, effective_from = $3, effective_to = $4, notes = $5, updated_at = now(), updated_by = $6 WHERE id = $1',
-        [id, body.name, body.effective_from, body.effective_to ?? null, body.notes ?? null, who.id],
+        [id, body.name, body.effective_from, body.effective_to ?? null, body.notes === undefined ? before.notes : body.notes, who.id],
       );
       await writeItems(tx, id, body.items);
       const after = await getSet(id, tx);

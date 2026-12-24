@@ -66,9 +66,6 @@ beforeAll(async () => {
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   expect(r.body.data).toMatchObject({ auto_start: true, sync_frequency_minutes: 1 });
   configId = r.body.data.id;
-  /* These follow a course configured once for all its batches (OPEN_QUESTIONS Q-65 with the setting off); each batch on its own,
-     the default, is the last describe. */
-  expect((await t.as('super').patch('/settings', { configure_each_batch: false })).status).toBe(200);
 });
 afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
@@ -89,6 +86,15 @@ interface Waiting {
 const lobby = async () => (await t.as('super').get('/lobby?state=WAITING&limit=200')).body.data as Waiting[];
 const inLobby = async (name: string) => (await lobby()).find((b) => b.name === name);
 const byName = async (name: string) => (await t.db.query<{ id: string; status: string; course_id: string | null; end_date: string }>('SELECT * FROM batches WHERE name = $1', [name])).rows[0]!;
+/* Each started batch is configured on its own (OPEN_QUESTIONS Q-65). */
+const configure = (id: string, as: 'super' | 'user' = 'super') => t.as(as).post(`/lobby/${id}/configure`, {});
+const starts = async (name: string) => {
+  const r = await configure((await byName(name)).id);
+  expect(r.body.message).toBe(`${name} is configured and has started its milestones.`);
+};
+/* What its invoices print: entered by a person, the other system does not have it. */
+const references = (batchId: string) =>
+  t.db.query("UPDATE batches SET engagement_order = 'TEST/WO/1', client_po_number = 'TEST/PO/1', client_po_date = '2026-12-01' WHERE id = $1", [batchId]);
 const told = async (batchId: string) =>
   ((await t.as('super').get('/notifications?limit=100')).body.data as { kind: string; batch_id: string; title: string; body: string }[]).filter((n) => n.batch_id === batchId);
 
@@ -109,11 +115,13 @@ describe('a batch that has started in IPP', () => {
     expect(await told(b.id)).toHaveLength(1);
   });
 
-  it('starts its milestones at once when the course gets its Annexure, invoiced on the students it has', async () => {
+  it('starts its milestones at once when it is configured, invoiced on the students it has', async () => {
     const b = (await inLobby('IPP batch 1'))!;
     const draft = await t.as('super').post('/financial-configs', { course_id: b.course_id, annexure_type_id: await annexureId(t.db, 'ANNEXURE_1'), fee_per_student: '10000.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
     const r = await t.as('super').post(`/financial-configs/${draft.body.data.id}/activate`, {});
-    expect(r.body.message).toBe('Configuration activated. 1 waiting batch started its milestones.');
+    expect(r.body.message).toBe('Configuration activated');
+    expect((await inLobby('IPP batch 1'))!.needs.map((n) => n.code)).toEqual(['CONFIGURE']);
+    await starts('IPP batch 1');
     expect(await inLobby('IPP batch 1')).toBeUndefined();
     /* From then on it is listed as configured, by the system. */
     expect((await t.as('super').get('/lobby?state=CONFIGURED')).body.data).toEqual([expect.objectContaining({ id: b.id, state: 'CONFIGURED', needs: [], external_code: 'IPP-B-0001' })]);
@@ -125,9 +133,11 @@ describe('a batch that has started in IPP', () => {
     expect(log.reason).toMatch(/Started in the other system on 2026-12-30T05:40:12.000Z/);
   });
 
-  it('goes on without anybody when its course is already configured', async () => {
+  it('waits for its own configuration also when its course has a fee', async () => {
     started.push(batch(2, course(1)));
     await sync();
+    expect((await byName('IPP batch 2')).status).toBe('DRAFT');
+    await starts('IPP batch 2');
     const b = await byName('IPP batch 2');
     expect(b.status).toBe('APPROVED');
     expect(await milestonesOf(t, b.id)).toHaveLength(3);
@@ -165,6 +175,7 @@ describe('a batch that has started in IPP', () => {
     const before = started;
     started = [...started, batch(40, course(1), { students: 0 })];
     await sync();
+    await configure((await byName('IPP batch 40')).id);
     expect((await inLobby('IPP batch 40'))!.needs).toEqual([{ code: 'STUDENTS', text: 'IPP has not given the number of students yet' }]);
     started = [...before, batch(40, course(1), { students: 12 })];
     await sync();
@@ -269,6 +280,7 @@ describe('a batch that has started in IPP', () => {
     const list = (await t.as('super').get('/centres?search=nashik')).body.data as { id: string; code: string; district_name: string; batches: number; source: string }[];
     expect(list.map((c) => [c.code, c.district_name, c.batches, c.source])).toEqual([['nc-2', 'Nashik', 1, 'API'], ['NC-3', 'Pune', 1, 'API']]);
     expect(list[0]!.id).toBe(mine.id);
+    await starts('IPP batch 50');
     const here = async (url: string) => ((await t.as('super').get(url)).body.data as { name: string }[]).map((b) => b.name);
     expect(await here(`/batches?centre_id=${mine.id}`)).toEqual(['IPP batch 50']);
     expect(await here(`/invoicing/batches?centre_id=${mine.id}`)).toEqual(['IPP batch 50']);
@@ -284,10 +296,10 @@ describe('a batch that has started in IPP', () => {
     expect((await t.as('user').post(`/lobby/${b.id}/course`, { course_id: b.suggestions[0]!.id })).status).toBe(403);
     expect((await t.as('super').post(`/lobby/${b.id}/course`, {})).status).toBe(422);
     const r = await t.as('super').post(`/lobby/${b.id}/course`, { course_id: b.suggestions[0]!.id });
-    expect(r.body.message).toBe('Course confirmed for 2 batches. 2 waiting batches started their milestones.');
+    expect(r.body.message).toBe('Course confirmed for 2 batches.');
     started.push(batch(5, { ...course(3), name: 'Course of IPP 1' }));
     await sync();
-    expect((await byName('IPP batch 5')).status).toBe('APPROVED');
+    expect((await inLobby('IPP batch 5'))!.needs.map((n) => n.code)).toEqual(['CONFIGURE']);
   });
 
   it('or is another course, added with a category', async () => {
@@ -314,7 +326,7 @@ describe('a batch that has started in IPP', () => {
     await makeFinancialConfig(t, b.course_id!, 'ANNEXURE_1', { effective_from: '2027-02-01' });
     expect((await inLobby('IPP batch 8'))!.needs).toEqual([{ code: 'FEE', text: 'The fee of this course is not in force on 01/01/2027, the start date of the batch' }]);
     await makeFinancialConfig(t, b.course_id!, 'ANNEXURE_2', { effective_from: '2027-01-01', effective_to: '2027-01-31' });
-    expect((await byName('IPP batch 8')).status).toBe('APPROVED');
+    await starts('IPP batch 8');
 
     started.push(batch(9, course(9)));
     await sync();
@@ -325,10 +337,10 @@ describe('a batch that has started in IPP', () => {
       drafts.push((await t.as('super').post('/financial-configs', { course_id: two.course_id, annexure_type_id: await annexureId(t.db, a), fee_per_student: '9000.00', fee_includes_gst: a === 'ANNEXURE_2', gst_rate: '18', effective_from: '2026-11-13' })).body.data.id);
     await t.db.query("UPDATE course_financial_configs SET status = 'ACTIVE', activated_at = now() WHERE id IN ($1, $2)", drafts);
     await sync();
-    expect((await inLobby('IPP batch 9'))!.needs.map((n) => n.code)).toEqual(['ANNEXURE_CHOICE']);
+    expect((await inLobby('IPP batch 9'))!.needs.map((n) => n.code)).toContain('ANNEXURE_CHOICE');
     const chosen = await t.as('super').patch(`/batches/${two.id}`, { annexure_type_id: await annexureId(t.db, 'ANNEXURE_2') });
-    expect(chosen.body.message).toBe('Batch updated. 1 waiting batch started its milestones.');
-    expect(chosen.body.data.status).toBe('APPROVED');
+    expect(chosen.status).toBe(200);
+    await starts('IPP batch 9');
   });
 
   it('is asked for by the scheduled job, which writes no audit row when nothing is new', async () => {
@@ -341,7 +353,7 @@ describe('a batch that has started in IPP', () => {
     started.push(batch(10, course(1)));
     await t.db.query("UPDATE api_configurations SET last_checked_at = now() - interval '61 seconds'");
     await runJob(jobOf('api-sync')!);
-    expect((await byName('IPP batch 10')).status).toBe('APPROVED');
+    expect((await inLobby('IPP batch 10'))!.needs.map((n) => n.code)).toEqual(['CONFIGURE']);
   });
 });
 
@@ -364,9 +376,6 @@ describe('any number of Annexures', () => {
 
   it('take any payment terms: 50% on the first day, 40% on the 15th, 10% on placement; the invoices follow', async () => {
     const a = (await add({ name: 'Annexure 4' })).body.data;
-    const { COMMENCEMENT: _c, ...others } = STANDARD_RULES.milestone_types;
-    /* The batch is only here because it has started, so the first day needs no other proof. */
-    expect((await t.as('super').patch(`/annexure-types/${a.id}`, { rules: { ...STANDARD_RULES, milestone_types: { ...others, COMMENCEMENT: [] } } })).status).toBe(200);
     const item = (sequence: number, name: string, percentage: string, over: object) => ({ sequence, code: `M${sequence}`, name, percentage, eligibility_condition: 'As agreed', ...over });
     const set = await t.as('super').post('/milestone-configs', {
       annexure_type_id: a.id, name: 'Payment terms', effective_from: '2026-11-13',
@@ -379,7 +388,7 @@ describe('any number of Annexures', () => {
     expect(set.status, JSON.stringify(set.body)).toBe(201);
     expect((await t.as('super').post(`/milestone-configs/${set.body.data.id}/activate`, {})).status).toBe(200);
     expect((await t.as('super').patch(`/annexure-types/${a.id}`, { auto_invoice: true })).status).toBe(200);
-    await t.as('super').post('/company-profiles', {
+    await t.as('super').put('/company', {
       name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A',
       bank_name: 'Test Bank', bank_account_name: 'Test Vendor Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'TEST0000001', bank_branch: 'Test Branch',
     });
@@ -390,6 +399,8 @@ describe('any number of Annexures', () => {
     const b = (await inLobby('IPP batch 20'))!;
     const fee = await t.as('super').post('/financial-configs', { course_id: b.course_id, annexure_type_id: a.id, fee_per_student: '10000.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
     await t.as('super').post(`/financial-configs/${fee.body.data.id}/activate`, {});
+    await references(b.id);
+    await starts('IPP batch 20');
     expect((await milestonesOf(t, b.id)).map((m) => [m.percentage, m.expected_date])).toEqual([['50.00', '2027-01-01'], ['40.00', '2027-01-15'], ['10.00', '2027-06-29']]);
 
     const invoices = async () => (await t.db.query<{ milestone_code: string; workflow: string; taxable_amount: string; invoice_date: string }>(
@@ -420,7 +431,6 @@ describe('any number of Annexures', () => {
   it('the invoice of the completion is up to the Annexure: 40% at the end of the batch, nothing where it has no such milestone', async () => {
     const make = async (name: string, completion: boolean) => {
       const a = (await add({ name })).body.data;
-      await t.as('super').patch(`/annexure-types/${a.id}`, { rules: { ...STANDARD_RULES, milestone_types: { ...STANDARD_RULES.milestone_types, COMMENCEMENT: [], COMPLETION: [] } } });
       const first = { sequence: 1, code: 'M1', name: 'First day', percentage: completion ? '60' : '100', eligibility_type: 'COMMENCEMENT', eligibility_condition: 'As agreed', date_method: 'START_DATE' };
       const last = { sequence: 2, code: 'M2', name: 'Completion', percentage: '40', eligibility_type: 'COMPLETION', eligibility_condition: 'As agreed', date_method: 'END_DATE' };
       const set = await t.as('super').post('/milestone-configs', { annexure_type_id: a.id, name: 'Terms', effective_from: '2026-11-13', items: completion ? [first, last] : [first] });
@@ -437,6 +447,8 @@ describe('any number of Annexures', () => {
       ids.push(b.id);
       const fee = await t.as('super').post('/financial-configs', { course_id: b.course_id, annexure_type_id: annexures[i], fee_per_student: '10000.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2026-11-13' });
       await t.as('super').post(`/financial-configs/${fee.body.data.id}/activate`, {});
+      await references(b.id);
+      await starts(`IPP batch ${n}`);
     }
     const invoices = async (id: string) => (await t.db.query<{ milestone_code: string }>('SELECT milestone_code, taxable_amount, invoice_date FROM invoices WHERE batch_id = $1 ORDER BY milestone_code', [id])).rows;
     const on = async (day: string) => {
@@ -477,18 +489,15 @@ describe('any number of Annexures', () => {
   });
 });
 
-describe('each started batch configured on its own (OPEN_QUESTIONS Q-65, the default)', () => {
+describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () => {
   const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' };
-  const configure = (id: string, as: 'super' | 'user' = 'super') => t.as(as).post(`/lobby/${id}/configure`, {});
 
   it('waits for its own Configure even when its course has a fee, and starts alone with it', async () => {
-    expect((await t.as('super').patch('/settings', { configure_each_batch: true })).status).toBe(200);
     started.push(batch(70, course(70)), batch(71, course(70)));
     await sync();
     const a = (await inLobby('IPP batch 70'))!;
     const b = (await inLobby('IPP batch 71'))!;
     expect(a.needs.map((n) => n.code)).toEqual(['ANNEXURE']);
-    expect(((await t.as('super').get('/lobby?state=WAITING&limit=200')).body.data as { each_batch: boolean }[]).every((x) => x.each_batch)).toBe(true);
     /* The course gets its fee: neither batch starts by itself, each says it waits to be configured. */
     await makeFinancialConfig(t, a.course_id!, 'ANNEXURE_1');
     await sync();

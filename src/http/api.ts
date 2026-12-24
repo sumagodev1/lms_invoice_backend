@@ -2,6 +2,8 @@ import { extendZodWithOpenApi } from '@asteasolutions/zod-to-openapi';
 import { Router, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env';
+import { database } from '../db/database';
+import { audit, type AuditEntry } from '../lib/audit';
 import type { Permission } from '../rbac/permissions';
 import { requirePermission, requireUser, userOf } from './auth';
 import { AppError, type FieldError } from './errors';
@@ -119,3 +121,6 @@ export const by = (c: { res: Response }): By => {
   const u = userOf(c.res);
   return { id: u.id, name: u.name, requestId: c.res.locals.requestId as string | undefined };
 };
+
+/* The audit row of an activity that changes nothing: a file opened, a report exported. Written before the answer is sent. */
+export const record = (c: { res: Response }, e: AuditEntry): Promise<void> => audit(database(), by(c), e);

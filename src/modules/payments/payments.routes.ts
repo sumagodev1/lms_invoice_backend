@@ -1,7 +1,7 @@
 import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../../config/env';
-import { Api, by } from '../../http/api';
+import { Api, by, record } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { created, ok } from '../../http/respond';
 import { amount, idParams, isoDate, optionalText, paging, reason, uuid } from '../../http/schemas';
@@ -156,6 +156,7 @@ paymentsApi.get(
   { auth: 'user', can: 'payments.view', summary: 'Downloads a payment supporting document', params: idParams, notFound: 'Document not found', file: 'The document' },
   async (c) => {
     const d = await paymentsService.download(c.params.id);
+    await record(c, { action: 'document.download', entity: 'payment', recordId: d.owner_id, after: { document_id: c.params.id, file_name: d.file_name } });
     c.res.setHeader('Content-Type', d.mime_type);
     c.res.setHeader('Content-Length', String(d.size_bytes));
     c.res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(d.file_name)}`);

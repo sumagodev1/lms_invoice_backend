@@ -104,19 +104,6 @@ accessApi.patch(
   async (c) => ok(c.res, await usersService.update(by(c), userOf(c.res), c.params.id, c.body), 'User saved'),
 );
 
-accessApi.put(
-  '/users/:id/permissions',
-  {
-    auth: 'user',
-    can: 'users_roles.edit',
-    summary: "A user's own grants and denials on top of the role",
-    params: idParams,
-    notFound: 'User not found',
-    body: z.object({ grants: permissionList, denials: permissionList }).strict(),
-  },
-  async (c) => ok(c.res, await usersService.setPermissions(by(c), userOf(c.res), c.params.id, c.body), 'Permissions saved'),
-);
-
 accessApi.delete(
   '/users/:id',
   { auth: 'user', can: 'users_roles.delete', summary: 'Deletes a user (kept in history)', params: idParams, notFound: 'User not found' },

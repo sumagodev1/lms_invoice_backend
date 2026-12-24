@@ -1,8 +1,7 @@
 import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../../config/env';
-import { VERIFICATION_KINDS } from '../../domain/milestones/types';
-import { Api, by } from '../../http/api';
+import { Api, by, record } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { created, ok } from '../../http/respond';
@@ -11,8 +10,8 @@ import { ACCEPTED } from '../../lib/storage';
 import { batchesService } from '../batches/batches.service';
 import { verificationsService } from './verifications.service';
 
-/* Milestone verifications and their evidence (PRD §19, §6.2). */
-export const verificationsApi = new Api('Verifications');
+/* The placement of a batch and its evidence (PRD §6.2, §19). */
+export const verificationsApi = new Api('Placement verification');
 
 const count = (label: string) =>
   z
@@ -22,7 +21,7 @@ const count = (label: string) =>
 
 verificationsApi.get(
   '/batches/:id/verifications',
-  { auth: 'user', can: 'verifications.view', summary: 'Every verification of the batch, newest first, with documents and placement figures', params: idParams, notFound: 'Batch not found' },
+  { auth: 'user', can: 'verifications.view', summary: 'The placement verifications of the batch, newest first, with documents and figures, and any verification of an earlier kind', params: idParams, notFound: 'Batch not found' },
   async (c) => {
     await batchesService.get(c.params.id);
     ok(c.res, await verificationsService.list(c.params.id));
@@ -34,13 +33,12 @@ verificationsApi.post(
   {
     auth: 'user',
     can: 'verifications.create',
-    summary: 'Submits a verification (one live per batch and kind). Placement needs the placement figures',
+    summary: 'Submits the placement figures of the batch (one live verification per batch)',
     status: 201,
     params: idParams,
     notFound: 'Batch not found',
     body: z
       .object({
-        kind: z.enum(VERIFICATION_KINDS),
         event_date: isoDate('Date'),
         remarks: optionalText('Remarks', 2000).optional(),
         placement: z
@@ -50,12 +48,11 @@ verificationsApi.post(
             self_employed: count('Self-employed candidates'),
             in_both: count('Candidates counted in both').default(0),
           })
-          .strict()
-          .optional(),
+          .strict(),
       })
       .strict(),
   },
-  async (c) => created(c.res, await verificationsService.submit(by(c), c.params.id, c.body), 'Verification submitted'),
+  async (c) => created(c.res, await verificationsService.submit(by(c), c.params.id, c.body), 'Placement submitted'),
 );
 
 verificationsApi.get(
@@ -159,6 +156,7 @@ verificationsApi.get(
   { auth: 'user', can: 'verifications.view', summary: 'Downloads a verification document', params: idParams, notFound: 'Document not found', file: 'The document' },
   async (c) => {
     const d = await verificationsService.download(c.params.id);
+    await record(c, { action: 'document.download', entity: 'verification', recordId: d.owner_id, after: { document_id: c.params.id, file_name: d.file_name } });
     c.res.setHeader('Content-Type', d.mime_type);
     c.res.setHeader('Content-Length', String(d.size_bytes));
     c.res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(d.file_name)}`);

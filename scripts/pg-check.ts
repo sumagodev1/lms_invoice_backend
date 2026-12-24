@@ -120,7 +120,7 @@ async function run() {
     const day = (n: number) => addDays(T, n);
     const annexures = await must<(Json & { code: string })[]>('super', 'GET', '/annexure-types');
     const annexure = (n: 1 | 2) => annexures.find((a) => a.code === `ANNEXURE_${n}`)!.id;
-    await must('super', 'POST', '/company-profiles', { name: 'Check Training Pvt Ltd', address: '1 Example Road, Pune', state: 'Maharashtra', state_code: '27' });
+    await must('super', 'PUT', '/company', { name: 'Check Training Pvt Ltd', address: '1 Example Road, Pune', state: 'Maharashtra', state_code: '27' });
     await must('super', 'POST', '/clients', { name: 'Check Client', billing_address: '2 Example Street, Mumbai', state: 'Maharashtra', state_code: '27' });
     const program = (await must('super', 'POST', '/programs', { name: 'Check Program', code: 'CHK' })).id;
     const course = async (name: string, code: string, annex: 1 | 2, fee: string) => {
@@ -141,14 +141,10 @@ async function run() {
     const starts = (await must<{ effective_from: string }[]>('super', 'GET', '/milestone-configs')).map((m) => m.effective_from).sort().at(-1)!;
     const START = day(-30) < starts ? starts : day(-30);
     const END = day(-1);
-    const batchBody = (c: string, annex: 1 | 2, name: string, quantity: number) => ({ program_id: program, course_id: c, name, batch_quantity: quantity, approved_quantity: quantity, start_date: START, end_date: END, annexure_type_id: annexure(annex) });
-    const verified = async (c: string, annex: 1 | 2, name: string, quantity: number, ...kinds: string[]) => {
+    const batchBody = (c: string, annex: 1 | 2, name: string, quantity: number) => ({ program_id: program, course_id: c, name, batch_quantity: quantity, approved_quantity: quantity, start_date: START, end_date: END, annexure_type_id: annexure(annex), engagement_order: 'CHK/WO/1', client_po_number: 'CHK/CPO/1', client_po_date: START });
+    const approved = async (c: string, annex: 1 | 2, name: string, quantity: number) => {
       const id = (await must('admin', 'POST', '/batches', batchBody(c, annex, name, quantity))).id;
       await must('admin', 'POST', `/batches/${id}/approve`);
-      for (const kind of kinds) {
-        const v = await must('user', 'POST', `/batches/${id}/verifications`, { kind, event_date: kind === 'COMMENCEMENT' ? START : END });
-        await must('admin', 'POST', `/verifications/${v.id}/approve`, {});
-      }
       return { id, milestones: await must<(Json & { code: string; status: string })[]>('user', 'GET', `/batches/${id}/milestones`) };
     };
     const generate = (m: string) => ask('user', 'POST', `/batch-milestones/${m}/invoices`);
@@ -156,11 +152,11 @@ async function run() {
     const money = (o: Json, ...keys: string[]) => keys.map((k) => o[k]);
     const invoiceOf = (id: string) => must('user', 'GET', `/invoices/${id}`);
 
-    const a = await verified(one1, 1, 'CHK-001', 30, 'COMMENCEMENT', 'COMPLETION', 'CERTIFICATION');
+    const a = await approved(one1, 1, 'CHK-001', 30);
     await must('user', 'PATCH', `/batch-milestones/${a.milestones[0]!.id}/invoice-quantity`, { quantity: 28, reason: 'Two students did not join' });
     const i1 = (await generate(a.milestones[0]!.id)).data;
     check('Annexure 1, M1: 28 × 20,000 × 50% + 18% GST', money(i1, 'taxable_amount', 'gst_amount', 'total_amount'), ['280000.00', '50400.00', '330400.00']);
-    const b = await verified(two, 2, 'CHK-002', 25, 'MID_COURSE');
+    const b = await approved(two, 2, 'CHK-002', 25);
     const i2 = (await generate(b.milestones[0]!.id)).data;
     check('Annexure 2, M1: 25 × 16,000 × 40%, GST taken out of the rate', money(i2, 'taxable_amount', 'gst_amount', 'total_amount'), ['135593.22', '24406.78', '160000.00']);
     await pay(i1.id, '150000.00');
@@ -185,7 +181,7 @@ async function run() {
     }
 
     console.log('\n3. Requests at the same moment');
-    const many = await together(8, (i) => verified(one1, 1, `CHK-1${String(i).padStart(2, '0')}`, 20, 'COMMENCEMENT', 'COMPLETION', 'CERTIFICATION'));
+    const many = await together(8, (i) => approved(one1, 1, `CHK-1${String(i).padStart(2, '0')}`, 20));
     const same = await together(20, () => generate(many[0]!.milestones[0]!.id));
     check('20 times "Generate" on one milestone: one invoice', tally(same), { 201: 1, 409: 19 });
     const others = await Promise.all(many.slice(1).flatMap((m) => [generate(m.milestones[0]!.id), generate(m.milestones[1]!.id)]));
@@ -209,7 +205,7 @@ async function run() {
     check('a payment and a cancellation of one invoice, 6 times: always exactly one', clean, 6);
 
     let fits = 0;
-    const c3 = await together(6, (i) => verified(one1, 1, `CHK-2${String(i).padStart(2, '0')}`, 30, 'COMMENCEMENT'));
+    const c3 = await together(6, (i) => approved(one1, 1, `CHK-2${String(i).padStart(2, '0')}`, 30));
     for (const x of c3) {
       const m = x.milestones[0]!.id;
       const [g, q] = await Promise.all([generate(m), ask('user', 'PATCH', `/batch-milestones/${m}/invoice-quantity`, { quantity: 27, reason: 'At the same moment as the invoice' })]);

@@ -62,7 +62,7 @@ const COURSE_SELECT = `SELECT c.id, c.program_id, p.name AS program_name, c.name
 const MESSAGES: Record<string, string> = {
   uq_programs_name: 'A program with this name already exists',
   uq_programs_code: 'A program with this code already exists',
-  uq_courses_name: 'This program already has a course with this name and category',
+  uq_courses_name: 'This program already has a course with this name',
   uq_courses_code: 'A course with this code already exists',
 };
 const unique = <T>(work: () => Promise<T>) =>

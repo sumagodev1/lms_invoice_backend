@@ -1,7 +1,7 @@
 /*
  * What a user may do: the catalogue of permissions, by module (PRD §3.3) and action (§3.4). A role is a set of these keys,
- * chosen on screen by the Super Admin (no code change); a user can be given more, or denied some, on their own. The Super
- * Admin role has every permission. The catalogue is served as it is (GET /permissions), so a module added here is offered for
+ * chosen on screen by the Super Admin (no code change), and a user has those of their role. The Super Admin role has every
+ * permission. The catalogue is served as it is (GET /permissions), so a module added here is offered for
  * every role at once. Every endpoint names the permission it needs and the server checks it (§3.6).
  */
 export interface PermissionModule {
@@ -27,7 +27,6 @@ export const PERMISSION_MODULES = [
       a('view_quantities', 'View quantity modification history'),
       a('view_receivables', 'View upcoming receivables'),
       a('view_outstanding', 'View outstanding and overdue payments'),
-      a('export', 'Export'),
     ],
   },
   {
@@ -51,17 +50,17 @@ export const PERMISSION_MODULES = [
   {
     key: 'financial_config',
     label: 'Financial Configuration',
-    actions: [a('view', 'View'), a('configure', 'Configure'), a('activate', 'Activate and deactivate'), a('view_history', 'View history')],
+    actions: [a('view', 'View'), a('configure', 'Configure'), a('activate', 'Activate and deactivate')],
   },
-  { key: 'annexure_config', label: 'Annexure Configuration', actions: [a('view', 'View'), a('configure', 'Configure')] },
+  { key: 'annexure_config', label: 'Annexure Configuration', actions: [a('view', 'View'), a('configure', 'Configure'), a('delete', 'Delete')] },
   {
     key: 'milestone_config',
     label: 'Milestone Configuration',
-    actions: [a('view', 'View'), a('configure', 'Configure'), a('activate', 'Activate and deactivate'), a('view_history', 'View history')],
+    actions: [a('view', 'View'), a('configure', 'Configure'), a('activate', 'Activate and deactivate')],
   },
   {
     key: 'verifications',
-    label: 'Milestone Verification',
+    label: 'Placement Verification',
     actions: [
       a('view', 'View'),
       a('create', 'Submit'),
@@ -111,7 +110,7 @@ export const PERMISSION_MODULES = [
     actions: [a('view', 'View'), a('configure', 'Configure'), a('sync', 'Run synchronization')],
   },
   { key: 'settings', label: 'Company and Invoice Settings', actions: [a('view', 'View'), a('configure', 'Configure')] },
-  { key: 'audit', label: 'Audit Log', actions: [a('view', 'View'), a('export', 'Export')] },
+  { key: 'audit', label: 'Audit Log', actions: [a('view', 'View')] },
 ] as const satisfies readonly PermissionModule[];
 
 type Module = (typeof PERMISSION_MODULES)[number];
@@ -124,17 +123,10 @@ const KNOWN = new Set<string>(PERMISSIONS);
 export const isPermission = (key: string): key is Permission => KNOWN.has(key);
 
 /*
- * A user's permissions: the role's, with the user's own grants added and denials taken away (a denial wins). Keys no longer
- * in the catalogue are ignored. A role that is switched off gives nothing; the Super Admin role gives everything.
+ * A user's permissions: those of the role. Keys no longer in the catalogue are ignored. A role that is switched off gives
+ * nothing; the Super Admin role gives everything.
  */
-export function effectivePermissions(
-  role: { isSuper: boolean; isActive: boolean; permissions: string[] },
-  own: { permission: string; allowed: boolean }[],
-): Set<Permission> {
-  if (role.isSuper && role.isActive) return new Set(PERMISSIONS);
+export function effectivePermissions(role: { isSuper: boolean; isActive: boolean; permissions: string[] }): Set<Permission> {
   if (!role.isActive) return new Set();
-  const result = new Set<Permission>(role.permissions.filter(isPermission));
-  for (const o of own) if (o.allowed && isPermission(o.permission)) result.add(o.permission);
-  for (const o of own) if (!o.allowed && isPermission(o.permission)) result.delete(o.permission);
-  return result;
+  return new Set(role.isSuper ? PERMISSIONS : role.permissions.filter(isPermission));
 }

@@ -2,7 +2,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import { env } from '../../config/env';
 import { BATCH_FIELD_KEYS } from '../../domain/po';
-import { Api, by } from '../../http/api';
+import { Api, by, record } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { created, ok } from '../../http/respond';
 import { flag, gstin, hasChange, idParams, isoDate, NO_CHANGE, optionalText, paging, reason, text, uuid } from '../../http/schemas';
@@ -326,6 +326,7 @@ poApi.get(
   },
   async (c) => {
     const d = await purchaseOrdersService.download(c.params.id);
+    await record(c, { action: c.query.inline === 'true' ? 'purchase_order.open' : 'purchase_order.download', entity: 'purchase_order', recordId: c.params.id, after: { po_number: d.po_number } });
     c.res.setHeader('Content-Type', d.mime_type);
     c.res.setHeader('Content-Length', String(d.size_bytes));
     c.res.setHeader('Content-Disposition', `${c.query.inline === 'true' ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(d.file_name)}`);

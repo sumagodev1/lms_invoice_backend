@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
 import { replaceMailer, type Mail } from '../src/lib/mailer';
-import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, needVerifications, type TestContext } from './helpers/app';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, type TestContext } from './helpers/app';
 
 /*
  * What runs by itself from the moment a course has its Annexure: the batches start, the schedule counts from invoice to
@@ -16,14 +16,13 @@ let refuse: string | null = null;
 
 beforeAll(async () => {
   t = await createTestContext();
-  await needVerifications(t);
   a1 = await annexureId(t.db, 'ANNEXURE_1');
   a2 = await annexureId(t.db, 'ANNEXURE_2');
-  const company = await t.as('super').post('/company-profiles', {
+  const company = await t.as('super').put('/company', {
     name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A',
     bank_name: 'Test Bank', bank_account_name: 'Test Vendor Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'TEST0000001', bank_branch: 'Test Branch',
   });
-  expect(company.status).toBe(201);
+  expect(company.status).toBe(200);
 });
 beforeEach(() => {
   outbox.length = 0;
@@ -53,11 +52,6 @@ const annexure = async (id: string, body: object) => {
   const r = await t.as('super').patch(`/annexure-types/${id}`, body);
   expect(r.status, JSON.stringify(r.body)).toBe(200);
   return r.body.data as Record<string, unknown>;
-};
-const verified = async (batchId: string, kind: string, event_date: string) => {
-  const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind, event_date });
-  expect(v.status, JSON.stringify(v.body)).toBe(201);
-  expect((await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {})).status).toBe(200);
 };
 interface Notification {
   id: string;
@@ -181,6 +175,9 @@ describe('automatic invoices', () => {
   });
 
   it('follow the schedule from invoice to invoice, are mailed to the configured addresses only, and tell people', async () => {
+    /* The batches of the tests above would be invoiced as well. */
+    for (const b of (await t.as('super').get('/batches?status=APPROVED&limit=100')).body.data as { id: string }[])
+      expect((await t.as('super').post(`/batches/${b.id}/cancel`, { reason: 'Made for another test' })).status).toBe(200);
     const ids = await makeCourse(t);
     await makeFinancialConfig(t, ids.courseId, 'ANNEXURE_2');
     const client = await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5' });
@@ -190,10 +187,9 @@ describe('automatic invoices', () => {
     expect(await annexure(a2, { auto_invoice: true, invoice_mail_to: ['Accounts@Example.test', 'head@example.test', 'accounts@example.test'] }))
       .toMatchObject({ auto_invoice: true, invoice_mail_to: ['accounts@example.test', 'head@example.test'] });
 
-    /* Due on 8 January, but not verified: nobody is invoiced for what is not confirmed. */
-    await day('2027-01-08');
+    /* Due on 8 January: not a day before. Nobody was there on the 8th and 9th. */
+    await day('2027-01-07');
     expect(await invoicesOf(batchId)).toEqual([]);
-    await verified(batchId, 'MID_COURSE', '2027-01-08');
     await day('2027-01-10');
     const [first] = await invoicesOf(batchId);
     expect(first).toMatchObject({ milestone_code: 'M1', auto_issued: true, created_by: null, invoice_date: '2027-01-10' });
@@ -218,8 +214,6 @@ describe('automatic invoices', () => {
     const log = await t.db.query<{ user_name: string; action: string }>("SELECT action, user_name FROM audit_logs WHERE entity = 'invoice' AND record_id = $1 ORDER BY id", [first!.id]);
     expect(log.rows).toEqual([{ action: 'invoice.generate', user_name: 'System' }, { action: 'invoice.mailed', user_name: 'System' }]);
 
-    setToday('2027-01-20');
-    await verified(batchId, 'COMPLETION', '2027-01-20');
     await day('2027-02-08');
     expect(await invoicesOf(batchId)).toHaveLength(1);
     await day('2027-02-09');
@@ -245,7 +239,6 @@ describe('automatic invoices', () => {
     const batchId = await makeBatch(t, ids, 'ANNEXURE_2');
     await t.as('super').post(`/batches/${batchId}/approve`);
     setToday('2027-01-08');
-    await verified(batchId, 'MID_COURSE', '2027-01-08');
     const client = (await t.as('super').get('/clients')).body.data[0].id as string;
     expect((await t.as('super').patch(`/batches/${batchId}`, { client_id: client, reason: 'Client chosen' })).status).toBe(200);
     await t.db.query('UPDATE clients SET is_active = false, is_default = false WHERE id = $1', [client]);
@@ -329,11 +322,10 @@ describe('reminders', () => {
     expect(await kinds()).toEqual([]);
     await on('2027-01-03');
     expect(await kinds()).toEqual(['MILESTONE_UPCOMING']);
-    expect((await notifications(batchId))[0]).toMatchObject({ title: expect.stringMatching(/^M1 of Batch \d+ comes up on 08\/01\/2027$/), body: expect.stringMatching(/Still needed: /) });
+    expect((await notifications(batchId))[0]).toMatchObject({ title: expect.stringMatching(/^M1 of Batch \d+ comes up on 08\/01\/2027$/), body: expect.stringMatching(/Everything else it needs is there/) });
     /* Once it is due, the first reminder is out of date and the new one takes its place. */
     await on('2027-01-08');
     expect(await kinds()).toEqual(['MILESTONE_DUE']);
-    await verified(batchId, 'MID_COURSE', '2027-01-08');
     const m1 = (await milestonesOf(t, batchId))[0]!;
     const inv = await t.as('user').post(`/batch-milestones/${m1.id}/invoices`);
     expect(inv.status, JSON.stringify(inv.body)).toBe(201);

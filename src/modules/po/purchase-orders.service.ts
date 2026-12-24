@@ -11,7 +11,6 @@ import { today } from '../../lib/dates';
 import { readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderPurchaseOrder } from '../../pdf/purchase-order';
-import { getSettings } from '../settings/settings';
 import { poInputs } from './po-inputs';
 import { applicableVersion, logoOf } from './po-templates.service';
 
@@ -139,7 +138,6 @@ export const purchaseOrdersService = {
           terms: i.terms,
           snapshotRevision: i.revision,
           milestones: i.milestones,
-          basis: (await getSettings(tx)).po_quantity_basis,
         });
         const pdf = await renderPurchaseOrder(content, { logo: await logoOf(tx, template.logo_document_id) });
         const saved = await saveFile('purchase_orders', 'pdf', pdf);
@@ -198,6 +196,6 @@ export const purchaseOrdersService = {
       'SELECT file_name, mime_type, size_bytes, storage_key, sha256 FROM documents WHERE id = $1',
       [po.document_id],
     ))!;
-    return { ...d, stream: readFile(d.storage_key) };
+    return { ...d, po_number: po.po_number, stream: readFile(d.storage_key) };
   },
 };

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
 import { approvedBatch, createTestContext, milestonesOf, type TestContext } from './helpers/app';
 
@@ -15,9 +16,7 @@ let B: { batchId: string; programId: string };
 let bM2: string;
 let bM3: string;
 
-async function invoiceFirst(batchId: string, kind: string, eventDate: string) {
-  const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind, event_date: eventDate });
-  await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
+async function invoiceFirst(batchId: string) {
   const m1 = (await milestonesOf(t, batchId))[0]!;
   const r = await t.as('user').post(`/batch-milestones/${m1.id}/invoices`);
   if (r.status !== 201) throw new Error(JSON.stringify(r.body));
@@ -26,13 +25,13 @@ async function invoiceFirst(batchId: string, kind: string, eventDate: string) {
 
 beforeAll(async () => {
   t = await createTestContext();
-  await t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' });
+  await t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' });
   await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' });
   A = await approvedBatch(t, 'ANNEXURE_2');
   B = await approvedBatch(t, 'ANNEXURE_1');
   setToday('2027-02-16');
-  const ia = await invoiceFirst(A.batchId, 'MID_COURSE', '2027-02-15');
-  await invoiceFirst(B.batchId, 'COMMENCEMENT', '2027-01-02');
+  const ia = await invoiceFirst(A.batchId);
+  await invoiceFirst(B.batchId);
   await t.as('payment').post(`/invoices/${ia.id}/payments`, { amount: 50000, payment_date: '2027-02-16', payment_mode: 'NEFT' });
   const ms = await milestonesOf(t, B.batchId);
   bM2 = ms[1]!.id;
@@ -131,7 +130,7 @@ describe('Higher Authority dashboard (PRD §13)', () => {
 
   it('receivables for the next 7 and 30 days count each milestone once and leave out Not Eligible and overdue (§13.8–13.9)', async () => {
     setToday('2027-03-25');
-    await t.as('super').post('/jobs/milestone-refresh/run');
+    await runJob(jobOf('milestone-refresh')!);
     const r7 = (await t.as('management').get('/dashboard/receivables?days=7')).body.data;
     expect(r7).toMatchObject({ from: '2027-03-25', to: '2027-04-01' });
     expect(r7.rows.map((x: { batch_id: string; milestone_code: string; category: string; expected_payment_amount: string }) =>

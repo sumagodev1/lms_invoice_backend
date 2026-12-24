@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pgliteDatabase } from '../src/db/database';
 import { setToday } from '../src/lib/dates';
-import { approvedBatch, createTestContext, makeBatch, milestonesOf, needVerifications, type TestContext } from './helpers/app';
+import { approvedBatch, createTestContext, makeBatch, milestonesOf, type TestContext } from './helpers/app';
 
 /*
  * The centre of a batch entered here: its list, the batch form, and the same filter on every list, dashboard and total. Centres
@@ -23,8 +23,7 @@ const data = async (url: string, who: 'super' | 'user' | 'payment' | 'management
 
 beforeAll(async () => {
   t = await createTestContext();
-  await needVerifications(t);
-  await t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' });
+  await t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' });
   await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' });
   pune = (await t.as('super').post('/centres', { name: 'Pune East', code: 'PE', district_name: 'Pune' })).body.data;
   nagpur = (await t.as('super').post('/centres', { name: 'Nagpur', code: 'NG', district_name: 'Nagpur' })).body.data;
@@ -78,8 +77,6 @@ describe('a batch entered by hand', () => {
 describe('one centre', () => {
   it('is a filter of batches, the course table, invoices, payments, POs and both dashboards', async () => {
     for (const { batchId } of [A, B]) {
-      const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind: 'COMMENCEMENT', event_date: '2027-01-01' });
-      await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
       const inv = await t.as('user').post(`/batch-milestones/${(await milestonesOf(t, batchId))[0]!.id}/invoices`);
       expect(inv.status, JSON.stringify(inv.body)).toBe(201);
       /* Kept with the invoice; printed only when the wording of the Annexure says so. */

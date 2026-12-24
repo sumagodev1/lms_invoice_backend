@@ -38,9 +38,7 @@ async function sheetOf(bytes: Buffer) {
   return book.worksheets[0]!;
 }
 
-async function invoiceFirst(batchId: string, kind: string, eventDate: string) {
-  const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind, event_date: eventDate });
-  await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
+async function invoiceFirst(batchId: string) {
   const r = await t.as('user').post(`/batch-milestones/${(await milestonesOf(t, batchId))[0]!.id}/invoices`);
   if (r.status !== 201) throw new Error(JSON.stringify(r.body));
   return r.body.data as { id: string };
@@ -53,7 +51,7 @@ beforeAll(async () => {
     if (r.status >= 300) throw new Error(JSON.stringify(r.body));
     return r.body.data;
   };
-  await must(t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
+  await must(t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
   await must(t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' }));
   const other = await must(t.as('super').post('/clients', { name: 'Other State Client', billing_address: '3 Test Street, Bengaluru', state: 'Karnataka', state_code: '29' }));
   centre = await must(t.as('super').post('/centres', { name: 'Test Centre Pune', code: 'TC-1', district_name: 'Pune' }));
@@ -68,8 +66,8 @@ beforeAll(async () => {
   await must(t.as('super').post(`/po-template-versions/${template.versions[0]!.id}/activate`, {}));
 
   setToday('2027-02-16');
-  const ia = await invoiceFirst(A.batchId, 'MID_COURSE', '2027-02-15');
-  await invoiceFirst(B.batchId, 'COMMENCEMENT', '2027-01-02');
+  const ia = await invoiceFirst(A.batchId);
+  await invoiceFirst(B.batchId);
   const wrongPo = await must(t.as('user').post(`/batches/${B.batchId}/purchase-orders`));
   await must(t.as('admin').post(`/purchase-orders/${wrongPo.id}/cancel`, { reason: 'Wrong template' }));
   await must(t.as('user').post(`/batches/${B.batchId}/purchase-orders`));

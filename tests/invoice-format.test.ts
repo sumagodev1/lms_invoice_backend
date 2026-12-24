@@ -18,7 +18,7 @@ const CLIENT = { name: 'Test Client', billing_address: '2 Test Street, Mumbai 40
 
 beforeAll(async () => {
   t = await createTestContext();
-  expect((await t.as('super').post('/company-profiles', COMPANY)).status).toBe(201);
+  expect((await t.as('super').put('/company', COMPANY)).status).toBe(200);
   const c = await t.as('super').post('/clients', CLIENT);
   expect(c.status, JSON.stringify(c.body)).toBe(201);
   clientId = c.body.data.id;
@@ -40,7 +40,7 @@ describe('the references of the invoice', () => {
     expect(put.status, JSON.stringify(put.body)).toBe(200);
     expect(put.body.data.engagement_order).toBe('TEST/WO/01 dated 01/12/2026');
     expect((await approvedBatch(t, 'ANNEXURE_1', { client_po_number: 'PO-1', client_po_date: '2026-13-01' }).catch((e: Error) => e.message))).toContain('Client PO date');
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { client_po_number: 'PO-1', client_po_date: '2026-12-02', client_id: clientId });
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { engagement_order: null, client_po_number: 'PO-1', client_po_date: '2026-12-02', client_id: clientId });
     expect((await t.as('super').get(`/batches/${batchId}`)).body.data.client_po_date).toBe('2026-12-02');
     const c = await issue(batchId);
     expect(c.buyer).toMatchObject({ engagement_order: 'TEST/WO/01 dated 01/12/2026', buyer_name: 'The Registrar' });
@@ -60,7 +60,7 @@ describe('the engagement order of one batch', () => {
   it('is filled in from the client in the started courses, kept on the batch, and printed before the client\'s', async () => {
     const ids = await makeCourse(t);
     await makeFinancialConfig(t, ids.courseId, 'ANNEXURE_1');
-    const batchId = await makeBatch(t, ids, 'ANNEXURE_1');
+    const batchId = await makeBatch(t, ids, 'ANNEXURE_1', { engagement_order: null });
     /* As the synchronization leaves a started batch (tests/started-batches.test.ts). */
     await t.db.query("UPDATE batches SET source = 'API', external_id = 'IPP-T-1', external_code = 'IPP-T-1', external_started_at = now() WHERE id = $1", [batchId]);
     const row = async () => ((await t.as('super').get('/lobby?state=WAITING')).body.data as { id: string }[]).find((b) => b.id === batchId);
@@ -77,7 +77,7 @@ describe('the engagement order of one batch', () => {
   it('is filled in from the last batch when the client has none', async () => {
     expect((await t.as('super').put(`/clients/${clientId}`, { ...CLIENT, engagement_order: null })).status).toBe(200);
     const ids = await makeCourse(t);
-    const batchId = await makeBatch(t, ids, 'ANNEXURE_1');
+    const batchId = await makeBatch(t, ids, 'ANNEXURE_1', { engagement_order: null });
     await t.db.query("UPDATE batches SET source = 'API', external_id = 'IPP-T-2', external_code = 'IPP-T-2', external_started_at = now() WHERE id = $1", [batchId]);
     const row = ((await t.as('super').get('/lobby?state=WAITING')).body.data as { id: string }[]).find((b) => b.id === batchId);
     expect(row).toMatchObject({ engagement_order: null, client_engagement_order: null, suggested_engagement_order: 'TEST/WO/02 dated 05/12/2026', suggested_from: 'LAST_BATCH' });

@@ -12,6 +12,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | Method | Path | Permission | What it does |
 |---|---|---|---|
 | POST | `/auth/login` | Public | Signs in with email and password |
+| POST | `/auth/logout` | Any signed-in user | Records that the user signed out; the panel then forgets the token |
 | GET | `/auth/me` | Any signed-in user | The signed-in user, role and permissions |
 | POST | `/auth/change-password` | Any signed-in user | Changes the own password; other sessions end |
 | GET | `/permissions` | Any signed-in user | The catalogue of permissions by module (for the role editor) |
@@ -28,7 +29,6 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/users/:id` | `users_roles.view` | One user |
 | POST | `/users` | `users_roles.create` | Creates a user |
 | PATCH | `/users/:id` | `users_roles.edit` | Changes a user (name, email, role, status, a new password) |
-| PUT | `/users/:id/permissions` | `users_roles.edit` | A user's own grants and denials on top of the role |
 | DELETE | `/users/:id` | `users_roles.delete` | Deletes a user (kept in history) |
 | GET | `/audit-logs` | `audit.view` | The audit log, newest first, with filters |
 
@@ -59,6 +59,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/annexure-types` | `annexure_config.view` or `batches.view` or `financial_config.view` or `milestone_config.view` | The Annexure types |
 | POST | `/annexure-types` | `annexure_config.configure` | Adds an Annexure: empty, or like another one, whose rules, wording and payment terms (as a draft) it then starts with |
 | PATCH | `/annexure-types/:id` | `annexure_config.configure` | Changes an Annexure type: name, description, status, the rules on its milestones, the wording on the invoice, automatic invoices with their mail addresses, reminders |
+| DELETE | `/annexure-types/:id` | `annexure_config.delete` | Deletes an Annexure nothing was ever made with, and its payment terms; any other one can only be switched off |
 
 ## Configuration: milestones
 
@@ -109,12 +110,12 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/batch-conflicts/:id/accept` | `batches.edit` | Takes the API value into the batch |
 | POST | `/batch-conflicts/:id/dismiss` | `batches.edit` | Keeps the SARTHI value and closes the difference |
 
-## Verifications
+## Placement verification
 
 | Method | Path | Permission | What it does |
 |---|---|---|---|
-| GET | `/batches/:id/verifications` | `verifications.view` | Every verification of the batch, newest first, with documents and placement figures |
-| POST | `/batches/:id/verifications` | `verifications.create` | Submits a verification (one live per batch and kind). Placement needs the placement figures |
+| GET | `/batches/:id/verifications` | `verifications.view` | The placement verifications of the batch, newest first, with documents and figures, and any verification of an earlier kind |
+| POST | `/batches/:id/verifications` | `verifications.create` | Submits the placement figures of the batch (one live verification per batch) |
 | GET | `/verifications/:id` | `verifications.view` | One verification |
 | POST | `/verifications/:id/approve` | `verifications.approve` | Approves a submitted verification |
 | POST | `/verifications/:id/reject` | `verifications.reject` | Rejects a submitted verification, with a reason |
@@ -212,14 +213,11 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 
 | Method | Path | Permission | What it does |
 |---|---|---|---|
-| GET | `/company-profiles` | `settings.view` | Company profiles (the seller on tax invoices), the default first |
-| POST | `/company-profiles` | `settings.configure` | Adds a company profile (the first one becomes the default) |
-| GET | `/company-profiles/:id` | `settings.view` | One company profile |
-| PUT | `/company-profiles/:id` | `settings.configure` | Replaces a company profile (invoices already issued keep what they printed) |
-| POST | `/company-profiles/:id/make-default` | `settings.configure` | Makes a company profile the seller of new invoices |
-| POST | `/company-profiles/:id/logo` | `settings.configure` | Sets the logo printed on new invoices (PNG or JPG, at most 2 MB) |
-| DELETE | `/company-profiles/:id/logo` | `settings.configure` | Removes the logo (from new invoices) |
-| GET | `/company-profiles/:id/logo` | `settings.view` | The logo of a company profile |
+| GET | `/company` | `settings.view` | The company: the seller on tax invoices (null until it is entered) |
+| PUT | `/company` | `settings.configure` | Saves the company (invoices already issued keep what they printed) |
+| POST | `/company/logo` | `settings.configure` | Sets the logo printed on new invoices (PNG or JPG, at most 2 MB) |
+| DELETE | `/company/logo` | `settings.configure` | Removes the logo (from new invoices) |
+| GET | `/company/logo` | `settings.view` | The logo of the company |
 | GET | `/clients` | `settings.view` or `batches.view` | Clients (Bill To), the default first |
 | POST | `/clients` | `settings.configure` | Adds a client (the first one becomes the default) |
 | GET | `/clients/:id` | `settings.view` or `batches.view` | One client |
@@ -264,11 +262,3 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/lobby/count` | `batches.view` | How many started batches wait for their configuration, and how many have it |
 | POST | `/lobby/:id/course` | `batches.edit` | Says which course the batch is of, for all batches of that course of the other system: an existing one, or a new one (which needs masters.create) |
 | POST | `/lobby/:id/configure` | `financial_config.configure` | Configures this started batch alone (OPEN_QUESTIONS Q-65): the Annexure and fee of its course, saved before, apply to it, and it starts as soon as nothing else is missing |
-
-## Scheduled jobs
-
-| Method | Path | Permission | What it does |
-|---|---|---|---|
-| GET | `/jobs` | `settings.view` | The scheduled jobs and their last run |
-| GET | `/jobs/runs` | `settings.view` | Recent job runs, newest first |
-| POST | `/jobs/:job/run` | `settings.configure` | Runs a job now (e.g. refresh milestone status after changing a setting) |

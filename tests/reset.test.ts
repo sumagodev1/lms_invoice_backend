@@ -23,9 +23,9 @@ let logo: string;
 
 beforeAll(async () => {
   t = await createTestContext();
-  const co = await t.as('super').post('/company-profiles', COMPANY);
+  const co = await t.as('super').put('/company', COMPANY);
   companyId = co.body.data.id;
-  expect((await t.as('super').post(`/company-profiles/${companyId}/logo`).attach('file', PNG, 'logo.png')).status).toBe(200);
+  expect((await t.as('super').post('/company/logo').attach('file', PNG, 'logo.png')).status).toBe(200);
   expect((await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', engagement_order: 'TEST/WO/01 dated 01/12/2026' })).status).toBe(201);
   setToday('2027-01-01');
   const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
@@ -111,7 +111,7 @@ describe('removing everything but the Super Admin', () => {
 
   it('keeps the Super Admin users and makes the rest as on a new installation', async () => {
     /* Test data of every kind: a batch with an invoice, a company, a changed Annexure, setting and role, another user. */
-    expect((await t.as('super').post('/company-profiles', COMPANY)).status).toBe(201);
+    expect((await t.as('super').put('/company', COMPANY)).status).toBe(200);
     expect((await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27' })).status).toBe(201);
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
     const m = (await t.as('super').get(`/batches/${batchId}`)).body.data.milestones[0] as { id: string };

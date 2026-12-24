@@ -1,10 +1,10 @@
 import { json, one, rows, transaction, type Db } from '../../db/database';
 import { workflowOf } from '../../domain/invoicing';
 import type { AnnexureSource } from '../../domain/invoicing/rules';
-import { neededKinds } from '../../domain/invoicing/workflow';
+import { needsPlacement } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
 import { refreshBatch } from '../../domain/milestones/engine';
-import { KIND_LABEL, type MilestoneTerms, type VerificationKind } from '../../domain/milestones/types';
+import type { MilestoneTerms, VerificationKind } from '../../domain/milestones/types';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
@@ -12,12 +12,11 @@ import { audit } from '../../lib/audit';
 import { today } from '../../lib/dates';
 import { percentage } from '../../lib/money';
 import { ACCEPTED, readFile, removeFile, saveFile, sniff } from '../../lib/storage';
-import { getSettings } from '../settings/settings';
 
 /*
- * Milestone verifications (PRD §19, §6): a user submits that something happened (commencement, completion, assessment,
- * placement, …) with its date and evidence; a user with the approve permission approves or rejects it. Each change refreshes
- * the batch's milestones, which is what turns Generate Invoice on or off.
+ * The placement of a batch (PRD §6.2, §19): a user submits its figures with their date and evidence; a user with the approve
+ * permission approves or rejects them. Each change refreshes the batch's milestones, which is what turns Generate Invoice on or
+ * off. Verifications of other kinds, recorded before only the placement was verified (OPEN_QUESTIONS Q-68), stay as they are.
  *
  * Placement % = (employed + self-employed − counted in both) ÷ successful candidates × 100, rounded half-up to 2 places (§6.2).
  */
@@ -29,10 +28,9 @@ export interface PlacementInput {
 }
 
 export interface VerificationInput {
-  kind: VerificationKind;
   event_date: string;
   remarks?: string | null;
-  placement?: PlacementInput;
+  placement: PlacementInput;
 }
 
 const SELECT = `SELECT v.id, v.batch_id, v.kind, v.status, v.event_date, v.details, v.remarks, v.submitted_at, su.name AS submitted_by_name,
@@ -61,8 +59,8 @@ async function get(id: string, db?: Db) {
   return v;
 }
 
-/* The issued invoices of a batch that were issued on a verification of this kind: such a verification stays. */
-async function invoicesRelyingOn(db: Db, batchId: string, kind: VerificationKind): Promise<string[]> {
+/* The issued invoices of a batch that were issued on its placement: such a verification stays. */
+async function invoicesRelyingOn(db: Db, batchId: string): Promise<string[]> {
   const list = await rows<{ invoice_number: string; annexure: AnnexureSource } & Pick<MilestoneTerms, 'eligibility_type' | 'required_verifications'>>(
     `SELECT i.invoice_number, s.terms->'annexure' AS annexure, m.eligibility_type, m.required_verifications
      FROM invoices i JOIN batch_milestones m ON m.id = i.milestone_id JOIN batch_financial_snapshots s ON s.id = i.snapshot_id
@@ -70,7 +68,7 @@ async function invoicesRelyingOn(db: Db, batchId: string, kind: VerificationKind
     [batchId],
     db,
   );
-  return list.filter((x) => neededKinds(workflowOf(x.annexure).rules, x, true).includes(kind)).map((x) => x.invoice_number);
+  return list.filter((x) => needsPlacement(workflowOf(x.annexure).rules, x)).map((x) => x.invoice_number);
 }
 
 const lockVerification = async (db: Db, id: string) => {
@@ -81,11 +79,11 @@ const lockVerification = async (db: Db, id: string) => {
     db,
   );
   if (!v) throw AppError.notFound('Verification not found');
+  if (v.kind !== 'PLACEMENT') throw AppError.state('Only the placement is verified now. This earlier verification stays as it is, as history.');
   return v;
 };
 
-function placementErrors(p: PlacementInput | undefined, batchQuantity: number): { field: string; message: string }[] {
-  if (!p) return [{ field: 'body.placement', message: 'Enter the placement figures' }];
+function placementErrors(p: PlacementInput, batchQuantity: number): { field: string; message: string }[] {
   const out: { field: string; message: string }[] = [];
   if (p.successful_candidates > batchQuantity)
     out.push({ field: 'body.placement.successful_candidates', message: `Successful candidates cannot be more than the batch quantity (${batchQuantity})` });
@@ -109,30 +107,27 @@ export const verificationsService = {
         tx,
       );
       if (!b) throw AppError.notFound('Batch not found');
-      if (b.status !== 'APPROVED') throw AppError.state('Verifications are recorded for approved batches only.');
+      if (b.status !== 'APPROVED') throw AppError.state('The placement is recorded for approved batches only.');
       const errors: { field: string; message: string }[] = [];
       if (body.event_date > today()) errors.push({ field: 'body.event_date', message: 'The date cannot be in the future' });
-      if (body.kind === 'PLACEMENT') errors.push(...placementErrors(body.placement, b.batch_quantity ?? 0));
-      else if (body.placement) errors.push({ field: 'body.placement', message: 'Placement figures belong to a placement verification only' });
+      errors.push(...placementErrors(body.placement, b.batch_quantity ?? 0));
       if (errors.length) throw AppError.validation(errors);
       const v = await one<{ id: string }>(
         `INSERT INTO milestone_verifications (batch_id, kind, event_date, details, remarks, submitted_by)
-         VALUES ($1, $2, $3, $4::jsonb, $5, $6) RETURNING id`,
-        [batchId, body.kind, body.event_date, json({}), body.remarks ?? null, who.id],
+         VALUES ($1, 'PLACEMENT', $2, $3::jsonb, $4, $5) RETURNING id`,
+        [batchId, body.event_date, json({}), body.remarks ?? null, who.id],
         tx,
       ).catch((err) => {
         if (violated(err) === 'uq_verifications_live')
-          throw AppError.duplicate(`This batch already has a ${KIND_LABEL[body.kind].toLowerCase()} verification. Withdraw or reject it first.`);
+          throw AppError.duplicate('This batch already has a placement verification. Withdraw or reject it first.');
         throw err;
       });
-      if (body.kind === 'PLACEMENT' && body.placement) {
-        const p = body.placement;
-        await tx.query(
-          `INSERT INTO placement_verifications (verification_id, successful_candidates, employed, self_employed, in_both, placement_percentage)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [v!.id, p.successful_candidates, p.employed, p.self_employed, p.in_both, placementPercentage(p)],
-        );
-      }
+      const p = body.placement;
+      await tx.query(
+        `INSERT INTO placement_verifications (verification_id, successful_candidates, employed, self_employed, in_both, placement_percentage)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [v!.id, p.successful_candidates, p.employed, p.self_employed, p.in_both, placementPercentage(p)],
+      );
       const after = await get(v!.id, tx);
       await audit(tx, who, { action: 'verification.submit', entity: 'verification', recordId: v!.id, after });
       await refreshBatch(tx, batchId);
@@ -144,8 +139,6 @@ export const verificationsService = {
     return transaction(async (tx) => {
       const v = await lockVerification(tx, id);
       if (v.status !== 'SUBMITTED') throw AppError.state('Only a submitted verification can be approved or rejected.');
-      if (approve && v.submitted_by === who.id && !(await getSettings(tx)).verification_self_approval)
-        throw AppError.forbidden('Another user must approve a verification you submitted.');
       await tx.query(
         'UPDATE milestone_verifications SET status = $2, decided_by = $3, decided_at = now(), decision_reason = $4 WHERE id = $1',
         [id, approve ? 'APPROVED' : 'REJECTED', who.id, reason],
@@ -172,7 +165,7 @@ export const verificationsService = {
       const v = await lockVerification(tx, id);
       if (!['SUBMITTED', 'APPROVED'].includes(v.status)) throw AppError.state('This verification is already closed.');
       if (v.status === 'APPROVED' && !mayWithdrawApproved) throw AppError.forbidden('Only a user who can approve verifications can withdraw an approved one.');
-      const relying = await invoicesRelyingOn(tx, v.batch_id, v.kind);
+      const relying = await invoicesRelyingOn(tx, v.batch_id);
       if (relying.length)
         throw AppError.state(`Invoice ${relying.join(', ')} was issued on this verification. Cancel the invoice first, with a reason.`);
       await tx.query("UPDATE milestone_verifications SET status = 'WITHDRAWN', decision_reason = $2 WHERE id = $1", [id, reason]);
@@ -239,8 +232,8 @@ export const verificationsService = {
   },
 
   async download(documentId: string) {
-    const d = await one<{ file_name: string; mime_type: string; storage_key: string; size_bytes: number }>(
-      "SELECT file_name, mime_type, storage_key, size_bytes FROM documents WHERE id = $1 AND owner_type = 'VERIFICATION' AND deleted_at IS NULL",
+    const d = await one<{ owner_id: string; file_name: string; mime_type: string; storage_key: string; size_bytes: number }>(
+      "SELECT owner_id, file_name, mime_type, storage_key, size_bytes FROM documents WHERE id = $1 AND owner_type = 'VERIFICATION' AND deleted_at IS NULL",
       [documentId],
     );
     if (!d) throw AppError.notFound('Document not found');

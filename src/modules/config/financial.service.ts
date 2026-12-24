@@ -260,7 +260,8 @@ export const financialConfigService = {
          WHERE id = $1`,
         [
           id, b.fee_per_student, b.fee_includes_gst, b.pricing_method, b.billing_units ?? null, b.tax_treatment, b.gst_rate,
-          b.milestone_config_set_id ?? null, b.bid_reference ?? null, b.effective_from, b.effective_to ?? null, b.notes ?? null, who.id,
+          b.milestone_config_set_id ?? null, b.bid_reference === undefined ? before.bid_reference : b.bid_reference, b.effective_from,
+          b.effective_to ?? null, b.notes === undefined ? before.notes : b.notes, who.id,
         ],
       );
       const after = await getFinancial(id, tx);

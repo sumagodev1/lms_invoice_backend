@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
 import { dec, money } from '../src/lib/money';
 import { approvedBatch, createTestContext, milestonesOf, type TestContext } from './helpers/app';
@@ -9,20 +10,18 @@ const PDF = Buffer.from('%PDF-1.4\n% test-only document\n%%EOF\n');
 /* Test-only parties (not real companies or accounts). */
 beforeAll(async () => {
   t = await createTestContext();
-  const co = await t.as('super').post('/company-profiles', {
+  const co = await t.as('super').put('/company', {
     name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5',
   });
-  if (co.status !== 201) throw new Error(JSON.stringify(co.body));
+  if (co.status !== 200) throw new Error(JSON.stringify(co.body));
   const cl = await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27' });
   if (cl.status !== 201) throw new Error(JSON.stringify(cl.body));
 });
 afterAll(() => setToday('2026-12-18'));
 
-async function issuedInvoice(annexure: 'ANNEXURE_1' | 'ANNEXURE_2', kind: string, eventDate: string, today: string) {
+async function issuedInvoice(annexure: 'ANNEXURE_1' | 'ANNEXURE_2', today: string) {
   const { batchId } = await approvedBatch(t, annexure);
   setToday(today);
-  const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind, event_date: eventDate });
-  await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
   const m1 = (await milestonesOf(t, batchId))[0]!;
   const inv = await t.as('user').post(`/batch-milestones/${m1.id}/invoices`);
   if (inv.status !== 201) throw new Error(JSON.stringify(inv.body));
@@ -40,7 +39,7 @@ describe('payments received (PRD §12)', () => {
   let p4: string;
 
   it('records partial payments, each with the outstanding before and after it', async () => {
-    const r = await issuedInvoice('ANNEXURE_2', 'MID_COURSE', '2027-02-15', '2027-02-16');
+    const r = await issuedInvoice('ANNEXURE_2', '2027-02-16');
     invoiceId = r.invoice.id;
     batchId = r.batchId;
     expect(r.invoice).toMatchObject({ total_amount: '120000.00', due_date: '2027-03-18' });
@@ -158,13 +157,13 @@ describe('payments received (PRD §12)', () => {
 
 describe('overdue, reversal and cancellation', () => {
   it('an unpaid invoice past its due date is Overdue; after reversing its payments it can be cancelled', async () => {
-    const { batchId, invoice } = await issuedInvoice('ANNEXURE_1', 'COMMENCEMENT', '2027-01-02', '2027-01-05');
+    const { batchId, invoice } = await issuedInvoice('ANNEXURE_1', '2027-01-05');
     expect(invoice.due_date).toBe('2027-02-04');
     const p = await pay(invoice.id, { amount: 1000, payment_date: '2027-01-05', payment_mode: 'UPI' });
     expect(p.status).toBe(201);
 
     setToday('2027-02-05');
-    await t.as('super').post('/jobs/milestone-refresh/run');
+    await runJob(jobOf('milestone-refresh')!);
     expect((await milestonesOf(t, batchId))[0]!.status).toBe('OVERDUE');
     const row = (await t.as('user').get(`/invoices?batch_id=${batchId}`)).body.data[0];
     expect(row).toMatchObject({ payment_status: 'OVERDUE', received: '1000.00' });
@@ -178,18 +177,19 @@ describe('overdue, reversal and cancellation', () => {
     expect((await pay(invoice.id, { amount: 10, payment_date: '2027-02-05', payment_mode: 'UPI' })).status).toBe(409);
   });
 
-  it('payment settings: modes and overpayment are configurable', async () => {
+  it('the payment modes are configurable; more than the outstanding is always refused', async () => {
     expect((await t.as('super').patch('/settings', { payment_modes: [] })).status).toBe(422);
     expect((await t.as('super').patch('/settings', { payment_modes: ['NEFT', 'neft'] })).status).toBe(422);
-    expect((await t.as('super').patch('/settings', { payment_number_format: 'PAY-{SEQ' })).status).toBe(422);
-    const s = await t.as('super').patch('/settings', { payment_modes: ['NEFT', 'BANK_TRANSFER'], payment_allow_overpayment: true });
+    /* No setting any more (OPEN_QUESTIONS Q-68). */
+    expect((await t.as('super').patch('/settings', { payment_allow_overpayment: true })).status).toBe(422);
+    const s = await t.as('super').patch('/settings', { payment_modes: ['NEFT', 'BANK_TRANSFER'] });
     expect(s.status).toBe(200);
 
-    const { invoice } = await issuedInvoice('ANNEXURE_1', 'COMMENCEMENT', '2027-01-02', '2027-01-05');
+    const { invoice } = await issuedInvoice('ANNEXURE_1', '2027-01-05');
     expect((await pay(invoice.id, { amount: 10, payment_date: '2027-01-05', payment_mode: 'UPI' })).status).toBe(422);
     const over = await pay(invoice.id, { amount: '200000.00', payment_date: '2027-01-05', payment_mode: 'BANK_TRANSFER' });
-    expect(over.status).toBe(201);
-    expect(over.body.data.new_outstanding).toBe(money(dec(invoice.total_amount).minus('200000')));
-    expect((await t.as('user').get(`/invoices/${invoice.id}`)).body.data.payment_status).toBe('PAID');
+    expect(over.status).toBe(422);
+    const full = await pay(invoice.id, { amount: invoice.total_amount, payment_date: '2027-01-05', payment_mode: 'BANK_TRANSFER' });
+    expect(full.body.data).toMatchObject({ new_outstanding: '0.00', transaction_number: expect.stringMatching(/^SARTHI\/PAY\/2026-27\/\d{5}$/) });
   });
 });

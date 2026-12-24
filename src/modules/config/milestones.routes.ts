@@ -31,7 +31,7 @@ const item = z
     date_method: z.enum(DATE_METHODS),
     date_value: dateValue,
     fixed_date: isoDate('Fixed date').nullable().optional().default(null),
-    required_verifications: z.array(z.enum(VERIFICATION_KINDS)).max(7).default([]),
+    required_verifications: z.array(z.enum(VERIFICATION_KINDS)).max(7).default([]).transform((list) => list.filter((k) => k === 'PLACEMENT')),
     required_documents: z
       .array(z.object({ code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_]{2,40}$/, 'Document code: capital letters, digits or _'), label: text('Document label', 2, 120) }).strict())
       .max(20)

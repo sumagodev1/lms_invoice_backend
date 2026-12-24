@@ -9,7 +9,7 @@ import { audit, changes } from '../../lib/audit';
 import { mailConfigured } from '../../lib/mailer';
 import { copyTerms } from './milestones.service';
 import { workflowOf } from '../../domain/invoicing';
-import { descriptionProblem, type AnnexureRules } from '../../domain/invoicing/rules';
+import { descriptionProblem, placementOnly, type AnnexureRules } from '../../domain/invoicing/rules';
 import { STANDARD_RULES } from '../../domain/invoicing/standard';
 import { ELIGIBILITY_TYPES, VERIFICATION_KINDS, type MilestoneTerms } from '../../domain/milestones/types';
 
@@ -37,17 +37,37 @@ interface AnnexureRow {
   ready_milestones: number;
   active_milestone_sets: number;
   batches: number;
+  /* Why it cannot be deleted; null: it can. */
+  delete_problem: string | null;
 }
+
+/*
+ * Only an Annexure nothing was ever made with can be deleted (OPEN_QUESTIONS Q-67). What refers to it is history (batches, also
+ * deleted drafts, their terms and invoices, course fees, PO templates) and stays; Annexure 1 and 2 have a service of their own.
+ */
+const DELETE_PROBLEM = `CASE
+      WHEN t.workflow <> 'STANDARD' THEN 'It is one of the two Annexures this system is built on.'
+      WHEN EXISTS (SELECT 1 FROM invoices i WHERE i.annexure_type_id = t.id) THEN 'Invoices have been issued under it.'
+      WHEN EXISTS (SELECT 1 FROM batches b WHERE b.annexure_type_id = t.id AND b.deleted_at IS NULL)
+        OR EXISTS (SELECT 1 FROM batch_financial_snapshots s WHERE s.annexure_type_id = t.id) THEN 'Batches use it, or have used it.'
+      WHEN EXISTS (SELECT 1 FROM batches b WHERE b.annexure_type_id = t.id) THEN 'A deleted draft batch used it, and is kept as history.'
+      WHEN EXISTS (SELECT 1 FROM course_financial_configs f WHERE f.annexure_type_id = t.id) THEN 'Course fees have been entered for it.'
+      WHEN EXISTS (SELECT 1 FROM po_templates p WHERE p.annexure_type_id = t.id) THEN 'A PO template was made for it.'
+    END`;
 
 const SELECT = `SELECT t.id, t.code, t.name, t.description, t.workflow, t.is_active, t.rules, t.invoice_description,
     t.auto_invoice, t.invoice_mail_to, t.reminder_days,
     (SELECT count(*) FROM batch_milestones m JOIN batches b ON b.id = m.batch_id WHERE b.annexure_type_id = t.id AND b.status = 'APPROVED'
        AND b.deleted_at IS NULL AND m.can_generate AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.milestone_id = m.id))::int AS ready_milestones,
     (SELECT count(*) FROM milestone_config_sets s WHERE s.annexure_type_id = t.id AND s.status = 'ACTIVE')::int AS active_milestone_sets,
-    (SELECT count(*) FROM batches b WHERE b.annexure_type_id = t.id AND b.deleted_at IS NULL)::int AS batches
+    (SELECT count(*) FROM batches b WHERE b.annexure_type_id = t.id AND b.deleted_at IS NULL)::int AS batches,
+    ${DELETE_PROBLEM} AS delete_problem
   FROM annexure_types t`;
+const read = async (where: string, params: unknown[] = [], db?: Db) =>
+  (await rows<AnnexureRow>(`${SELECT} ${where}`, params, db)).map((a) => ({ ...a, rules: placementOnly(a.rules) }));
 
-const kinds = z.array(z.enum(VERIFICATION_KINDS)).max(VERIFICATION_KINDS.length).transform((list) => VERIFICATION_KINDS.filter((k) => list.includes(k)));
+/* Only the placement is verified (OPEN_QUESTIONS Q-68): other kinds, from rules saved before, are dropped. */
+const kinds = z.array(z.enum(VERIFICATION_KINDS)).max(VERIFICATION_KINDS.length).transform((list) => list.filter((k) => k === 'PLACEMENT'));
 const rulesSchema = z
   .object({
     milestone_types: z
@@ -84,7 +104,7 @@ annexuresApi.get(
     can: ['annexure_config.view', 'batches.view', 'financial_config.view', 'milestone_config.view'],
     summary: 'The Annexure types',
   },
-  async ({ res }) => ok(res, await rows<AnnexureRow>(`${SELECT} ORDER BY t.code`), undefined, { mail_configured: mailConfigured() }),
+  async ({ res }) => ok(res, await read('ORDER BY t.code'), undefined, { mail_configured: mailConfigured() }),
 );
 
 /* ANNEXURE_3 from "Annexure 3"; a number is added when the code is taken. */
@@ -113,7 +133,7 @@ annexuresApi.post(
   async (c) => {
     const result = await named(() =>
       transaction(async (tx) => {
-        const from = c.body.copy_from ? await one<AnnexureRow>(`${SELECT} WHERE t.id = $1`, [c.body.copy_from], tx) : null;
+        const from = c.body.copy_from ? (await read('WHERE t.id = $1', [c.body.copy_from], tx))[0] : null;
         if (c.body.copy_from && !from) throw AppError.validation([{ field: 'body.copy_from', message: 'Choose an existing Annexure' }]);
         const r = (await one<{ id: string }>(
           `INSERT INTO annexure_types (code, name, description, workflow, rules, invoice_description, created_by, updated_by)
@@ -123,7 +143,7 @@ annexuresApi.post(
           tx,
         ))!;
         const draft = from ? await copyTerms(tx, by(c), from.id, r.id, c.body.name) : null;
-        const added = (await one<AnnexureRow>(`${SELECT} WHERE t.id = $1`, [r.id], tx))!;
+        const added = (await read('WHERE t.id = $1', [r.id], tx))[0]!;
         await audit(tx, by(c), { action: 'annexure.create', entity: 'annexure_type', recordId: r.id, after: { ...added, copied_from: from?.name ?? null } });
         return { ...added, draft_set_id: draft };
       }),
@@ -163,7 +183,7 @@ annexuresApi.patch(
   },
   async (c) => {
     const result = await named(() => transaction(async (tx) => {
-      const before = await one<AnnexureRow>(`${SELECT} WHERE t.id = $1 FOR UPDATE OF t`, [c.params.id], tx);
+      const before = (await read('WHERE t.id = $1 FOR UPDATE OF t', [c.params.id], tx))[0];
       if (!before) throw AppError.notFound('Annexure type not found');
       await tx.query(
         `UPDATE annexure_types SET name = $2, description = $3, is_active = $4, rules = $5::jsonb, invoice_description = $6,
@@ -182,7 +202,7 @@ annexuresApi.patch(
           c.body.reminder_days === undefined ? before.reminder_days : c.body.reminder_days,
         ],
       );
-      const after = (await one<AnnexureRow>(`${SELECT} WHERE t.id = $1`, [c.params.id], tx))!;
+      const after = (await read('WHERE t.id = $1', [c.params.id], tx))[0]!;
       if (c.body.rules) {
         const problems = await misfits(tx, after);
         if (problems.length)
@@ -196,5 +216,36 @@ annexuresApi.patch(
       return after;
     }));
     ok(c.res, result, 'Annexure type saved');
+  },
+);
+
+annexuresApi.delete(
+  '/annexure-types/:id',
+  {
+    auth: 'user',
+    can: 'annexure_config.delete',
+    summary: 'Deletes an Annexure nothing was ever made with, and its payment terms; any other one can only be switched off',
+    params: idParams,
+    notFound: 'Annexure type not found',
+  },
+  async (c) => {
+    await transaction(async (tx) => {
+      /* Locked first, so that a batch or a course fee made at this moment is seen, or waits and is refused. */
+      await tx.query('SELECT 1 FROM annexure_types WHERE id = $1 FOR UPDATE', [c.params.id]);
+      const [a] = await read('WHERE t.id = $1', [c.params.id], tx);
+      if (!a) throw AppError.notFound('Annexure type not found');
+      if (a.delete_problem) throw AppError.state(`${a.name} cannot be deleted. ${a.delete_problem} Switch it off instead.`);
+      const { delete_problem: _none, ...before } = a;
+      const terms = await rows(
+        `SELECT s.*, (SELECT json_agg(i ORDER BY i.sequence) FROM milestone_config_items i WHERE i.set_id = s.id) AS items
+         FROM milestone_config_sets s WHERE s.annexure_type_id = $1 ORDER BY s.name, s.version`,
+        [a.id],
+        tx,
+      );
+      await tx.query('DELETE FROM milestone_config_sets WHERE annexure_type_id = $1', [a.id]);
+      await tx.query('DELETE FROM annexure_types WHERE id = $1', [a.id]);
+      await audit(tx, by(c), { action: 'annexure.delete', entity: 'annexure_type', recordId: a.id, before: { ...before, payment_terms: terms } });
+    });
+    ok(c.res, null, 'Annexure deleted');
   },
 );

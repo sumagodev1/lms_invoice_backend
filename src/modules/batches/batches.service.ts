@@ -1,6 +1,6 @@
 import { database, json, one, rows, transaction, type Db } from '../../db/database';
 import { workflowOf } from '../../domain/invoicing';
-import { neededKinds } from '../../domain/invoicing/workflow';
+import { needsPlacement } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
 import { replaceFee, type FeeInput } from '../config/financial.service';
 import { refreshCounts } from '../invoices/invoices.service';
@@ -12,7 +12,7 @@ import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
-import { audit, changes } from '../../lib/audit';
+import { audit, changes, CHANGES_ONLY } from '../../lib/audit';
 import { getSettings } from '../settings/settings';
 
 /*
@@ -149,9 +149,8 @@ export async function getBatch(id: string, db?: Db) {
     [id],
     db,
   );
-  /* needed_verifications: those its Annexure's rules (of the batch's own terms) ask for the type, plus those its configuration adds. */
-  const { invoice_needs_verification } = await getSettings(db);
-  const milestones = own.map(({ annexure, ...m }) => ({ ...m, needed_verifications: neededKinds(workflowOf(annexure).rules, m, invoice_needs_verification) }));
+  /* needs_placement: whether it waits for the placement of the batch, by the terms of the batch itself. */
+  const milestones = own.map(({ annexure, ...m }) => ({ ...m, needs_placement: needsPlacement(workflowOf(annexure).rules, m) }));
   const conflicts = await rows(
     `SELECT id, field, local_value, api_value, detected_at FROM batch_sync_conflicts WHERE batch_id = $1 AND status = 'OPEN' ORDER BY detected_at`,
     [id],
@@ -458,11 +457,12 @@ export const batchesService = {
   history: (id: string) =>
     rows(
       `SELECT id, action, entity, record_id, before, after, reason, user_name, created_at FROM audit_logs
-       WHERE (entity = 'batch' AND record_id = $1)
+       WHERE ((entity = 'batch' AND record_id = $1)
           OR (entity = 'batch_milestone' AND record_id IN (SELECT id::text FROM batch_milestones WHERE batch_id = $1::uuid))
           OR (entity = 'verification' AND record_id IN (SELECT id::text FROM milestone_verifications WHERE batch_id = $1::uuid))
           OR (entity = 'batch_conflict' AND record_id IN (SELECT id::text FROM batch_sync_conflicts WHERE batch_id = $1::uuid))
-          OR (entity = 'purchase_order' AND record_id IN (SELECT id::text FROM purchase_orders WHERE batch_id = $1::uuid))
+          OR (entity = 'purchase_order' AND record_id IN (SELECT id::text FROM purchase_orders WHERE batch_id = $1::uuid)))
+         AND ${CHANGES_ONLY}
        ORDER BY created_at DESC, id DESC LIMIT 500`,
       [id],
     ),

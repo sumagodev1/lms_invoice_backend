@@ -1,11 +1,11 @@
 import { beforeAll, describe, expect, it } from 'vitest';
+import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
-import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, needVerifications, type TestContext } from './helpers/app';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
 
 let t: TestContext;
 beforeAll(async () => {
   t = await createTestContext();
-  await needVerifications(t);
 });
 
 describe('manual batch entry', () => {
@@ -66,7 +66,7 @@ describe('approval starts the financial workflow', () => {
     expect(b.body.data.status).toBe('APPROVED');
     expect(b.body.data.snapshot.revision).toBe(1);
     expect(b.body.data.snapshot.terms.financial.fee_per_student).toBe('10000.00');
-    expect(b.body.data.milestones.map((m: { needed_verifications: string[] }) => m.needed_verifications)).toEqual([['COMMENCEMENT'], ['COMPLETION', 'CERTIFICATION'], ['PLACEMENT']]);
+    expect(b.body.data.milestones.map((m: { needs_placement: boolean }) => m.needs_placement)).toEqual([false, false, true]);
     const ms = await milestonesOf(t, batchId);
     expect(ms.map((m) => [m.code, m.percentage, m.expected_date])).toEqual([
       ['M1', '50.00', '2027-01-01'],
@@ -151,15 +151,14 @@ describe('after approval', () => {
   it('dates move milestones into Upcoming and Due by themselves', async () => {
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
     setToday('2026-12-20');
-    await t.as('super').post('/jobs/milestone-refresh/run');
+    await runJob(jobOf('milestone-refresh')!);
     expect((await milestonesOf(t, batchId))[0]!.status).toBe('UPCOMING');
     setToday('2027-01-01');
-    const run = await t.as('super').post('/jobs/milestone-refresh/run');
-    expect(run.body.data.status).toBe('SUCCESS');
+    const run = await runJob(jobOf('milestone-refresh')!);
+    expect(run.status).toBe('SUCCESS');
     const m1 = (await milestonesOf(t, batchId))[0]!;
     expect(m1.status).toBe('DUE');
-    expect(m1.can_generate).toBe(false);
-    expect(m1.blockers).toEqual(['Commencement verification has not been submitted']);
+    expect(m1).toMatchObject({ can_generate: true, blockers: [] });
     setToday('2026-12-18');
   });
 

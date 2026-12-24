@@ -1,8 +1,8 @@
-import type { Express } from 'express';
+import express, { type Express } from 'express';
 import request from 'supertest';
-import { afterAll } from 'vitest';
+import { afterAll, expect } from 'vitest';
 import { createApp } from '../../src/app';
-import { one, pgliteDatabase, useDatabase, type Database } from '../../src/db/database';
+import { one, pgliteDatabase, rows, useDatabase, type Database } from '../../src/db/database';
 import { migrate } from '../../src/db/migrate';
 import { setToday } from '../../src/lib/dates';
 import { hashPassword } from '../../src/lib/secrets';
@@ -14,6 +14,19 @@ import { dropSchemas, postgresSchema } from './postgres';
  * The password is a test-only value. With `npm run test:pg` it is a schema in the PostgreSQL test database instead (postgres.ts).
  */
 afterAll(dropSchemas);
+
+/*
+ * Every activity leaves an audit row (PRD §23, OPEN_QUESTIONS Q-70): whatever a test file made the API do successfully, other than
+ * read, has one with the id of its request. A file that resets the data, and with it the log, is left out.
+ */
+const done: { db: Database; id: string; what: string }[] = [];
+afterAll(async () => {
+  for (const db of new Set(done.map((d) => d.db))) {
+    if (await one("SELECT 1 AS x FROM audit_logs WHERE action = 'system.reset_test_data' LIMIT 1", [], db)) continue;
+    const logged = new Set((await rows<{ request_id: string }>('SELECT DISTINCT request_id FROM audit_logs WHERE request_id IS NOT NULL', [], db)).map((r) => r.request_id));
+    expect(done.filter((d) => d.db === db && !logged.has(d.id)).map((d) => d.what), 'done without an audit row').toEqual([]);
+  }
+});
 
 export const TEST_PASSWORD = 'test-only-Passw0rd';
 
@@ -47,11 +60,15 @@ export async function createTestContext(): Promise<TestContext> {
   setToday('2026-12-18');
   const db = process.env.TEST_DATABASE === 'postgres' ? await postgresSchema() : await pgliteDatabase();
   await migrate(db);
-  /* Most tests are about something else than the references an invoice prints: there they may be empty. With the default (on),
-     tests/invoice-references.test.ts. */
-  await db.query("INSERT INTO settings (key, value) VALUES ('invoice_references_required', 'false') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
   useDatabase(db);
-  const app = createApp();
+  const app = express();
+  app.use((req, res, next) => {
+    res.on('finish', () => {
+      if (req.method !== 'GET' && res.statusCode < 300) done.push({ db, id: String(res.getHeader('X-Request-Id')), what: `${req.method} ${req.originalUrl}` });
+    });
+    next();
+  });
+  app.use(createApp());
   const hash = await hashPassword(TEST_PASSWORD);
   const users = {} as TestContext['users'];
   for (const [key, role] of Object.entries(ROLES) as [RoleKey, string][]) {
@@ -127,6 +144,10 @@ export async function makeFinancialConfig(
   return created.body.data.id as string;
 }
 
+/* What every invoice prints, so that a batch can be invoiced; tests/invoice-references.test.ts is about a batch without them. */
+export const REFERENCES = { engagement_order: 'TEST/WO/00 dated 01/12/2026', client_po_number: 'TEST/PO/0', client_po_date: '2026-12-01' };
+export const NO_REFERENCES = { engagement_order: null, client_po_number: null, client_po_date: null };
+
 export async function makeBatch(t: TestContext, ids: { programId: string; courseId: string }, annexure: 'ANNEXURE_1' | 'ANNEXURE_2', over: Record<string, unknown> = {}) {
   seq += 1;
   const r = await t.as('super').post('/batches', {
@@ -137,6 +158,7 @@ export async function makeBatch(t: TestContext, ids: { programId: string; course
     start_date: '2027-01-01',
     end_date: '2027-03-31',
     annexure_type_id: await annexureId(t.db, annexure),
+    ...REFERENCES,
     ...over,
   });
   if (r.status !== 201) throw new Error(`batch: ${JSON.stringify(r.body)}`);
@@ -164,9 +186,3 @@ export const milestonesOf = async (t: TestContext, batchId: string) =>
     invoice_quantity: number;
     percentage: string;
   }[];
-
-/* Switches on that invoices wait for approved verifications (off by default, OPEN_QUESTIONS Q-63), for the tests of that. */
-export async function needVerifications(t: TestContext, on = true) {
-  const r = await t.as('super').patch('/settings', { invoice_needs_verification: on });
-  if (r.status !== 200) throw new Error(JSON.stringify(r.body));
-}

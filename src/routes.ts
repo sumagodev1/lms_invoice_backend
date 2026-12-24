@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import type { Api } from './http/api';
-import { jobsApi } from './jobs/jobs.routes';
 import { accessApi } from './modules/access/access.routes';
 import { authApi } from './modules/access/auth.routes';
 import { notificationsApi } from './modules/automation/notifications.routes';
@@ -40,7 +39,6 @@ export const apis = (): Api[] => [
   settingsApi,
   notificationsApi,
   lobbyApi,
-  jobsApi,
 ];
 
 export function apiRouter(): Router {

@@ -93,7 +93,7 @@ async function main() {
   const annexures = await call<(Json & { code: string })[]>('super', 'GET', '/annexure-types');
   const annexure = (n: 1 | 2) => annexures.find((a) => a.code === `ANNEXURE_${n}`)!.id;
 
-  await call('super', 'POST', '/company-profiles', {
+  await call('super', 'PUT', '/company', {
     name: 'Demo Training Services Pvt Ltd', address: '1 Example Road, Pune 411001', state: 'Maharashtra', state_code: '27',
     gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A', bank_name: 'Demo Bank', bank_account_name: 'Demo Training Services Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'DEMO0000001', bank_branch: 'Example Road, Pune',
     email: 'accounts@example.com', phone: '000-0000000', signatory_name: 'A. Signatory', signatory_designation: 'Director',
@@ -136,8 +136,6 @@ async function main() {
   const approve = (id: string) => call('admin', 'POST', `/batches/${id}/approve`);
   const po = (id: string) => call('user', 'POST', `/batches/${id}/purchase-orders`);
   const milestone = async (id: string, code: string) => (await call<(Json & { code: string })[]>('user', 'GET', `/batches/${id}/milestones`)).find((m) => m.code === code)!.id;
-  const submit = (id: string, kind: string, date: number, extra: object = {}) => call('user', 'POST', `/batches/${id}/verifications`, { kind, event_date: day(date), ...extra });
-  const verify = async (id: string, kind: string, date: number, extra: object = {}) => call('admin', 'POST', `/verifications/${(await submit(id, kind, date, extra)).id}/approve`, {});
   const quantity = (m: string, q: number, reason: string) => call('user', 'PATCH', `/batch-milestones/${m}/invoice-quantity`, { quantity: q, reason });
   const invoice = (m: string) => call('user', 'POST', `/batch-milestones/${m}/invoices`);
   const pay = (inv: Json, amount: string, date: number, mode = 'NEFT', ref = '') =>
@@ -148,7 +146,6 @@ async function main() {
   const fsd = await batch('FSD', 'FSD-001', 1, 30, -35, -5, { centre_id: pune });
   await approve(fsd);
   await po(fsd);
-  await verify(fsd, 'COMMENCEMENT', -35);
   const fsd1 = await milestone(fsd, 'M1');
   await quantity(fsd1, 28, 'Two students did not join');
   on(-34);
@@ -159,8 +156,6 @@ async function main() {
   const typo = await pay(i1, '108400.00', -15, 'RTGS');
   await call('admin', 'POST', `/payments/${typo.id}/correct`, { amount: '180400.00', payment_date: day(-15), payment_mode: 'RTGS', transaction_reference: typo.transaction_reference, reason: 'Amount typed wrongly' });
   on(-5);
-  await verify(fsd, 'COMPLETION', -5);
-  await verify(fsd, 'CERTIFICATION', -5);
   on(-4);
   const i2 = await invoice(await milestone(fsd, 'M2'));
   on(-2);
@@ -172,7 +167,6 @@ async function main() {
   await approve(py);
   await po(py);
   on(-12);
-  await verify(py, 'MID_COURSE', -12);
   await invoice(await milestone(py, 'M1'));
 
   /* DA-003: M1 partly paid and overdue. */
@@ -180,7 +174,6 @@ async function main() {
   const da = await batch('DA', 'DA-003', 1, 20, -35, 25, { centre_id: nagpur });
   await approve(da);
   await po(da);
-  await verify(da, 'COMMENCEMENT', -35);
   const i3 = await invoice(await milestone(da, 'M1'));
   on(-20);
   await pay(i3, '50000.00', -20, 'CHEQUE', '004512');
@@ -190,21 +183,17 @@ async function main() {
   const cc = await batch('CC', 'CC-004', 2, 40, -10, 50, { approved_quantity: 38, centre_id: nagpur });
   await approve(cc);
 
-  /* DM-005: ready to invoice. DM-006: its commencement waits for approval. */
+  /* DM-005 and DM-006: ready to invoice. */
   on(-3);
   const dm = await batch('DM', 'DM-005', 1, 24, -3, 28);
   await approve(dm);
-  await verify(dm, 'COMMENCEMENT', -3);
   const dm6 = await batch('DM', 'DM-006', 1, 18, -2, 29);
   await approve(dm6);
-  on(-1);
-  await submit(dm6, 'COMMENCEMENT', -2, { remarks: 'Attendance sheet checked on day one' });
 
   /* FSD-007: a cancelled invoice and its replacement; M3 not payable. */
   on(-30);
   const fsd7 = await batch('FSD', 'FSD-007', 1, 15, -30, 5, { client_po_number: 'CPO-7781', client_po_date: day(-31) });
   await approve(fsd7);
-  await verify(fsd7, 'COMMENCEMENT', -30);
   const fsd71 = await milestone(fsd7, 'M1');
   const wrong = await invoice(fsd71);
   on(-28);

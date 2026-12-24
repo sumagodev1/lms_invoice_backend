@@ -9,7 +9,7 @@ import type { Terms } from './milestones/engine';
  *
  * Value: quantity × the approved value per student (the rate, times the months or days when priced so), split into taxable
  * value and GST by the batch's terms (GST added to an exclusive rate, taken out of an inclusive one: OPEN_QUESTIONS Q-18).
- * The quantity is the original batch quantity, or the approved candidates when the setting po_quantity_basis says so (Q-29).
+ * The quantity is the original batch quantity (Q-29).
  */
 export const BATCH_FIELDS = {
   PROGRAM: 'Program',
@@ -28,8 +28,6 @@ export const BATCH_FIELDS = {
 export type BatchField = keyof typeof BATCH_FIELDS;
 export const BATCH_FIELD_KEYS = Object.keys(BATCH_FIELDS) as [BatchField, ...BatchField[]];
 export const DEFAULT_BATCH_FIELDS: BatchField[] = ['PROGRAM', 'COURSE', 'BATCH', 'ANNEXURE', 'BATCH_QUANTITY', 'START_DATE', 'END_DATE'];
-
-export type QuantityBasis = 'ORIGINAL' | 'APPROVED_ELSE_ORIGINAL';
 
 export interface TemplateVersionContent {
   template_id: string;
@@ -106,14 +104,12 @@ export interface PoContent {
   annexure: { code: string; name: string };
   financial: Terms['financial'] & { snapshot_revision: number; value_per_student: Amount };
   quantity: number;
-  quantity_basis: QuantityBasis;
+  /* Always the batch quantity; an older PO may have been made on the approved candidates. */
+  quantity_basis: 'ORIGINAL' | 'APPROVED_ELSE_ORIGINAL';
   description: string;
   amounts: { gross: Amount; taxable: Amount; gst: Amount; total: Amount; in_words: string };
   milestones: (PoMilestone & { taxable: Amount; gst: Amount; total: Amount })[];
 }
-
-export const poQuantity = (b: Pick<PoBatch, 'batch_quantity' | 'approved_quantity'>, basis: QuantityBasis): number =>
-  basis === 'APPROVED_ELSE_ORIGINAL' && b.approved_quantity && b.approved_quantity > 0 ? b.approved_quantity : b.batch_quantity;
 
 export const serviceDescription = (program: string, course: string, batch: string, annexure: string): string =>
   `${program} – ${course} – Batch ${batch} – ${annexure}`;
@@ -126,11 +122,10 @@ export function buildPoContent(i: {
   terms: Terms;
   snapshotRevision: number;
   milestones: PoMilestone[];
-  basis: QuantityBasis;
 }): PoContent {
   const t = i.template;
   const fin = i.terms.financial;
-  const quantity = poQuantity(i.batch, i.basis);
+  const quantity = i.batch.batch_quantity;
   const perStudent = valuePerStudent(fin);
   const gross = perStudent.times(quantity);
   const { taxable, gst } = split(gross, fin);
@@ -162,7 +157,7 @@ export function buildPoContent(i: {
     annexure: { code: i.terms.annexure.code, name: i.terms.annexure.name },
     financial: { ...fin, snapshot_revision: i.snapshotRevision, value_per_student: money(perStudent) },
     quantity,
-    quantity_basis: i.basis,
+    quantity_basis: 'ORIGINAL',
     description: serviceDescription(i.terms.program.name, i.terms.course.name, i.batch.name, i.terms.annexure.name),
     amounts: { gross: money(gross), taxable: money(taxable), gst: money(gst), total, in_words: amountInWords(total) },
     milestones: i.milestones.map((m) => {

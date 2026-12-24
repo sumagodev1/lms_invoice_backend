@@ -5,14 +5,13 @@ import { audit } from '../../lib/audit';
 import { displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
 import { notify } from '../automation/notifications.service';
-import { getSettings } from '../settings/settings';
 import { studentsFromSql } from './source-system';
 
 /*
  * From a started course to its invoices without a step in between (OPEN_QUESTIONS Q-45):
  * - the Annexure configured for a course (by its active course fee) is the one of its batches;
  * - a batch that has started in the other system is approved by the system as soon as nothing is missing, which includes a
- *   person configuring that batch (Q-65, setting configure_each_batch);
+ *   person configuring that batch (Q-65);
  * - an approved batch starts its milestones the moment its configurations are in force.
  * What still misses something waits in the lobby, which says what.
  */
@@ -94,7 +93,7 @@ export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
     else if ('problem' in r && r.problem !== 'NOT_APPROVED') out.push({ code: 'MILESTONES', text: PROBLEM_TEXT[r.problem] });
   }
   /* Q-65: a started batch is configured on its own, by a person, also when its course has a fee (which is then filled in). */
-  if (b.status === 'DRAFT' && b.source === 'API' && !b.configured_at && !out.some((n) => n.code === 'ANNEXURE' || n.code === 'FEE') && (await getSettings(db)).configure_each_batch)
+  if (b.status === 'DRAFT' && b.source === 'API' && !b.configured_at && !out.some((n) => n.code === 'ANNEXURE' || n.code === 'FEE'))
     out.push({ code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' });
   /* Never invoiced on the places of the batch while the system that keeps the students has not said how many there are. */
   if (b.students_from && !(b.approved_quantity && b.approved_quantity > 0)) out.push({ code: 'STUDENTS', text: `${b.students_from} has not given the number of students yet` });

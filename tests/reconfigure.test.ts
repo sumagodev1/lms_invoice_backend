@@ -14,8 +14,8 @@ beforeAll(async () => {
   one = await annexureId(t.db, 'ANNEXURE_1');
   two = await annexureId(t.db, 'ANNEXURE_2');
   const bank = { bank_name: 'Test Bank', bank_account_name: 'Test Vendor Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'TEST0000001', bank_branch: 'Test Branch' };
-  const co = await t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A', ...bank });
-  expect(co.status, JSON.stringify(co.body)).toBe(201);
+  const co = await t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A', ...bank });
+  expect(co.status, JSON.stringify(co.body)).toBe(200);
   expect((await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5' })).status).toBe(201);
 });
 afterAll(() => setToday('2026-12-18'));
@@ -29,8 +29,6 @@ const fees = async (courseId: string) =>
   )).rows;
 async function invoiceFirst(batchId: string) {
   setToday('2027-01-05');
-  const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind: 'COMMENCEMENT', event_date: '2027-01-02' });
-  await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
   const r = await t.as('super').post(`/batch-milestones/${(await milestonesOf(t, batchId))[0]!.id}/invoices`);
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return r.body.data as { id: string; invoice_number: string };
@@ -196,8 +194,8 @@ describe('changing a batch that is already configured', () => {
       const set = await t.as('super').post('/milestone-configs', {
         annexure_type_id: one, course_id: courseId, name: `Terms ${parts.join('/')}`, effective_from: '2027-01-01',
         items: [
-          item(1, parts[0], 'COMMENCEMENT', 'START_DATE', { required_verifications: ['COMMENCEMENT'] }),
-          item(2, parts[1], 'COMPLETION_CERTIFICATION', 'END_DATE', { required_verifications: ['COMPLETION', 'CERTIFICATION'] }),
+          item(1, parts[0], 'COMMENCEMENT', 'START_DATE'),
+          item(2, parts[1], 'COMPLETION_CERTIFICATION', 'END_DATE'),
           item(3, parts[2], 'PLACEMENT', 'DAYS_FROM_END', { date_value: '90', placement_threshold: '75', required_verifications: ['PLACEMENT'] }),
         ],
       });

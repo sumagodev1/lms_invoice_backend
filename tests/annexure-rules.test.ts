@@ -3,10 +3,10 @@ import { workflowOf } from '../src/domain/invoicing';
 import { ANNEXURE_2_RULES } from '../src/domain/invoicing/annexure2';
 import { descriptionProblem, renderDescription, type AnnexureRules } from '../src/domain/invoicing/rules';
 import { setToday } from '../src/lib/dates';
-import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, needVerifications, type TestContext } from './helpers/app';
+import { annexureId, approvedBatch, createTestContext, makeBatch, makeCourse, makeFinancialConfig, milestonesOf, type TestContext } from './helpers/app';
 
 /*
- * What a user configures of an Annexure besides its milestones: the milestone types with their verifications, the order rules
+ * What a user configures of an Annexure besides its milestones: the milestone types, the order rules
  * and the wording on the invoice. A batch that has started keeps the rules of its snapshot; an issued invoice keeps its text.
  */
 let t: TestContext;
@@ -14,7 +14,6 @@ let a1: string;
 let a2: string;
 beforeAll(async () => {
   t = await createTestContext();
-  await needVerifications(t);
   a1 = await annexureId(t.db, 'ANNEXURE_1');
   a2 = await annexureId(t.db, 'ANNEXURE_2');
 });
@@ -26,8 +25,6 @@ const save = (id: string, body: object, who: 'super' | 'user' | 'management' = '
 const milestone = (sequence: number, eligibility_type: string, percentage: string, over: object = {}) => ({
   sequence, code: `M${sequence}`, name: `Milestone ${sequence}`, percentage, eligibility_type, eligibility_condition: 'As agreed', date_method: 'START_DATE', ...over,
 });
-const neededOf = async (batchId: string) =>
-  ((await t.as('super').get(`/batches/${batchId}`)).body.data.milestones as { code: string; needed_verifications: string[] }[]).map((m) => `${m.code}: ${m.needed_verifications.join('+')}`);
 
 describe('the wording on the invoice', () => {
   const values = {
@@ -89,6 +86,9 @@ describe('the rules of an Annexure type', () => {
 });
 
 describe('a change of the rules', () => {
+  /* The milestone types in the terms a batch has. */
+  const rulesOf = async (batchId: string) =>
+    Object.keys((await t.as('super').get(`/batches/${batchId}`)).body.data.snapshot.terms.annexure.rules.milestone_types as object).sort();
   let running: string;
   let ids: { programId: string; courseId: string };
 
@@ -97,32 +97,23 @@ describe('a change of the rules', () => {
     await makeFinancialConfig(t, ids.courseId, 'ANNEXURE_2');
     running = await makeBatch(t, ids, 'ANNEXURE_2');
     await t.as('super').post(`/batches/${running}/approve`);
-    const usual = ['M1: MID_COURSE', 'M2: COMPLETION', 'M3: ASSESSMENT', 'M4: PLACEMENT'];
-    expect(await neededOf(running)).toEqual(usual);
+    expect(await rulesOf(running)).toEqual(['ASSESSMENT', 'COMPLETION', 'CUSTOM', 'MID_COURSE', 'PLACEMENT']);
 
-    const r = await save(a2, {
-      rules: { ...ANNEXURE_2_RULES, milestone_types: { ...ANNEXURE_2_RULES.milestone_types, COMMENCEMENT: ['COMMENCEMENT'], ASSESSMENT: ['ATTENDANCE', 'ASSESSMENT'] } },
-    });
+    /* A kind that is not verified any more (OPEN_QUESTIONS Q-68), as a page opened before sends it, is dropped. */
+    const r = await save(a2, { rules: { ...ANNEXURE_2_RULES, milestone_types: { ...ANNEXURE_2_RULES.milestone_types, COMMENCEMENT: ['COMMENCEMENT'] } } });
     expect(r.status).toBe(200);
-    expect(r.body.data.rules.milestone_types.ASSESSMENT).toEqual(['ASSESSMENT', 'ATTENDANCE']);
+    expect(r.body.data.rules.milestone_types).toMatchObject({ COMMENCEMENT: [], PLACEMENT: ['PLACEMENT'] });
     const audited = await t.as('super').get(`/audit-logs?entity=annexure_type&record_id=${a2}`);
     expect(audited.body.data[0]).toMatchObject({ action: 'annexure.update' });
 
-    setToday('2027-07-01');
-    const assessment = async (batchId: string) => (await milestonesOf(t, batchId))[2]!.blockers.join();
-    expect(await neededOf(running)).toEqual(usual);
-    await t.as('super').patch(`/batches/${running}`, { approved_quantity: 29 });
-    expect(await assessment(running)).not.toMatch(/Attendance/);
-
+    expect(await rulesOf(running)).not.toContain('COMMENCEMENT');
     const fresh = await makeBatch(t, ids, 'ANNEXURE_2');
     await t.as('super').post(`/batches/${fresh}/approve`);
-    expect(await neededOf(fresh)).toEqual(['M1: MID_COURSE', 'M2: COMPLETION', 'M3: ASSESSMENT+ATTENDANCE', 'M4: PLACEMENT']);
-    expect(await assessment(fresh)).toMatch(/Attendance verification has not been submitted/);
+    expect(await rulesOf(fresh)).toContain('COMMENCEMENT');
 
-    const revised = await t.as('super').post(`/batches/${running}/revise-terms`, { reason: 'The client asked for attendance' });
+    const revised = await t.as('super').post(`/batches/${running}/revise-terms`, { reason: 'The client asked for a first payment' });
     expect(revised.status).toBe(200);
-    expect(await neededOf(running)).toContain('M3: ASSESSMENT+ATTENDANCE');
-    setToday('2026-12-18');
+    expect(await rulesOf(running)).toContain('COMMENCEMENT');
   });
 
   it('lets Annexure 2 be set up in another way, without touching Annexure 1', async () => {
@@ -136,7 +127,6 @@ describe('a change of the rules', () => {
     const batch = await makeBatch(t, ids, 'ANNEXURE_2', { start_date: '2027-04-01', end_date: '2027-06-30' });
     await t.as('super').post(`/batches/${batch}/approve`);
     expect((await milestonesOf(t, batch)).map((m) => `${m.code} ${Number(m.percentage)}`)).toEqual(['M1 60', 'M2 40']);
-    expect(await neededOf(batch)).toEqual(['M1: COMMENCEMENT', 'M2: COMPLETION']);
 
     /* Annexure 1 has rules of its own: a mid-course milestone is still not one of its. */
     expect(await annexure(a1)).toEqual(before);
@@ -157,19 +147,66 @@ describe('a change of the rules', () => {
   });
 });
 
+describe('deleting an Annexure', () => {
+  const add = async (name: string, copy_from?: string) => {
+    const r = await t.as('super').post('/annexure-types', { name, copy_from });
+    expect(r.status).toBe(201);
+    return r.body.data.id as string;
+  };
+  const remove = (id: string, who: 'super' | 'admin' = 'super') => t.as(who).delete(`/annexure-types/${id}`);
+  const problem = async (id: string) => (await annexure(id) as Annexure & { delete_problem: string | null }).delete_problem;
+
+  it('removes an unused one with its payment terms, and keeps what it was in the audit log', async () => {
+    const id = await add('Annexure Unused', a1);
+    expect(await problem(id)).toBeNull();
+    expect((await remove(id, 'admin')).status).toBe(403);
+    expect((await remove(id)).status).toBe(200);
+    expect(await annexure(id)).toBeUndefined();
+    expect((await t.db.query('SELECT 1 FROM milestone_config_sets WHERE annexure_type_id = $1', [id])).rows).toHaveLength(0);
+    const log = (await t.db.query<{ before: { name: string; payment_terms: { items: unknown[] }[] } }>("SELECT before FROM audit_logs WHERE action = 'annexure.delete' AND record_id = $1", [id])).rows;
+    expect(log).toHaveLength(1);
+    expect(log[0]!.before.name).toBe('Annexure Unused');
+    expect(log[0]!.before.payment_terms[0]!.items).toHaveLength(3);
+    expect((await remove(id)).status).toBe(404);
+  });
+
+  it('refuses Annexure 1 and 2', async () => {
+    for (const id of [a1, a2]) {
+      const r = await remove(id);
+      expect(r.status).toBe(409);
+      expect(r.body.message).toMatch(/built on.*Switch it off instead/);
+    }
+  });
+
+  it('refuses one with a course fee, a draft batch (also a deleted one) or a PO template', async () => {
+    const ids = await makeCourse(t);
+    const fee = await add('Annexure Fee');
+    await makeFinancialConfig(t, ids.courseId, 'ANNEXURE_1', { annexure_type_id: fee });
+    expect(await problem(fee)).toMatch(/Course fees/);
+
+    const used = await add('Annexure Batch');
+    const batch = await makeBatch(t, ids, 'ANNEXURE_1', { annexure_type_id: used });
+    expect(await problem(used)).toMatch(/Batches use it/);
+    expect((await t.as('super').delete(`/batches/${batch}`)).status).toBe(200);
+    expect(await problem(used)).toMatch(/deleted draft batch/);
+
+    const templated = await add('Annexure Template');
+    await t.db.query("INSERT INTO po_templates (code, name, annexure_type_id, scope_key) VALUES ('DEL-1', 'Template', $1::uuid, $1::text || ':*')", [templated]);
+    expect(await problem(templated)).toMatch(/PO template/);
+
+    for (const id of [fee, used, templated]) {
+      expect((await remove(id)).status).toBe(409);
+      expect(await annexure(id)).toBeDefined();
+    }
+  });
+});
+
 describe('the wording and the invoices', () => {
   it('new invoices use the wording as it is now; an issued invoice keeps its text', async () => {
-    await t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27' });
+    await t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27' });
     await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27' });
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { name: 'WORDS-1' });
     setToday('2027-04-05');
-    const verified = async (kind: string, event_date: string) => {
-      const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind, event_date });
-      expect((await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {})).status).toBe(200);
-    };
-    await verified('COMMENCEMENT', '2027-01-02');
-    await verified('COMPLETION', '2027-03-31');
-    await verified('CERTIFICATION', '2027-04-02');
     const [m1, m2] = await milestonesOf(t, batchId);
     const issue = async (id: string) => {
       const r = await t.as('user').post(`/batch-milestones/${id}/invoices`);

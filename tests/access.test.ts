@@ -46,14 +46,25 @@ describe('permissions are checked by the server', () => {
     expect((await t.as('payment').get('/api-configs')).status).toBe(403);
   });
 
-  it('a user denial wins over the role', async () => {
-    const before = await t.as('admin').get('/batches');
-    expect(before.status).toBe(200);
-    const r = await t.as('super').put(`/users/${t.users.admin.id}/permissions`, { grants: [], denials: ['batches.view'] });
-    expect(r.status).toBe(200);
-    expect((await t.as('admin').get('/batches')).status).toBe(403);
-    await t.as('super').put(`/users/${t.users.admin.id}/permissions`, { grants: [], denials: [] });
+  it('a user has the permissions of the role, and nothing of their own', async () => {
     expect((await t.as('admin').get('/batches')).status).toBe(200);
+    /* Granted or denied to one user before there were only roles (OPEN_QUESTIONS Q-68): the rows stay and mean nothing. */
+    const own = (permission: string, allowed: boolean) => t.db.query('INSERT INTO user_permissions (user_id, permission, allowed) VALUES ($1, $2, $3)', [t.users.admin.id, permission, allowed]);
+    await own('batches.view', false);
+    await own('roles.edit', true);
+    expect((await t.as('admin').get('/batches')).status).toBe(200);
+    const me = (await t.as('admin').get('/auth/me')).body.data;
+    expect(me.permissions).toContain('batches.view');
+    expect(me.permissions).not.toContain('roles.edit');
+    expect((await t.as('super').put(`/users/${t.users.admin.id}/permissions`, { grants: [], denials: [] })).status).toBe(404);
+  });
+
+  it('a role that still has a permission that no longer exists can be opened and saved', async () => {
+    const role = (await t.as('super').post('/roles', { name: 'Older role', permissions: ['audit.view'] })).body.data;
+    await t.db.query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, 'audit.export')", [role.id]);
+    const open = ((await t.as('super').get('/roles')).body.data as { id: string; permissions: string[] }[]).find((r) => r.id === role.id)!;
+    expect(open.permissions).toEqual(['audit.view']);
+    expect((await t.as('super').patch(`/roles/${role.id}`, { permissions: open.permissions })).status).toBe(200);
   });
 
   it('nobody can delete or change audit rows', async () => {

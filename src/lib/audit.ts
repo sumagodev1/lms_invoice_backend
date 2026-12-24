@@ -3,7 +3,8 @@ import type { By } from '../http/api';
 
 /*
  * One audit row per change, written in the same transaction as the change (PRD §23): action, entity, record, the values before
- * and after, the reason, the user (id and name) and the request id. The table refuses updates and deletes.
+ * and after, the reason, the user (id and name) and the request id. Activity that changes nothing has its row too: signing in and
+ * out, a sign-in that failed, opened and downloaded files, exports, connection tests. The table refuses updates and deletes.
  */
 export interface AuditEntry {
   action: string;
@@ -12,6 +13,9 @@ export interface AuditEntry {
   before?: unknown;
   after?: unknown;
   reason?: string | null;
+  /* Named instead of the user when nobody is signed in. */
+  name?: string;
+  requestId?: string;
 }
 
 export async function audit(db: Db, who: By | null, e: AuditEntry): Promise<void> {
@@ -26,8 +30,8 @@ export async function audit(db: Db, who: By | null, e: AuditEntry): Promise<void
       e.after === undefined ? null : json(e.after),
       e.reason ?? null,
       who?.id ?? null,
-      who?.name ?? 'System',
-      who?.requestId ?? null,
+      who?.name ?? e.name ?? 'System',
+      who?.requestId ?? e.requestId ?? null,
     ],
   );
 }
@@ -45,3 +49,6 @@ export function changes<T extends Record<string, unknown>>(before: T, after: Par
   }
   return { before: b, after: a };
 }
+
+/* The history of one invoice or batch shows what was changed; who opened or downloaded its files is in the audit log. */
+export const CHANGES_ONLY = "action NOT LIKE '%.open' AND action NOT LIKE '%.download'";

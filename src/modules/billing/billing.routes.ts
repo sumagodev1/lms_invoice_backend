@@ -5,9 +5,9 @@ import { Api, by } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { created, ok } from '../../http/respond';
 import { flag, gstin, idParams, optionalText, pan, queryFlag, text } from '../../http/schemas';
-import { clientsService, companyProfilesService } from './billing.service';
+import { clientsService, companyService } from './billing.service';
 
-/* Company profiles (the seller on tax invoices) and clients (Bill To), PRD §10.2, §10.3, §10.8, §10.9. */
+/* The company (the seller on tax invoices) and clients (Bill To), PRD §10.2, §10.3, §10.8, §10.9. */
 export const billingApi = new Api('Billing parties');
 
 const stateCode = z
@@ -44,7 +44,6 @@ const company = z
     bank_branch: optionalText('Branch', 200).optional(),
     signatory_name: optionalText('Signatory name', 120).optional(),
     signatory_designation: optionalText('Signatory designation', 120).optional(),
-    is_active: flag('Active').optional(),
   })
   .strict()
   .superRefine(gstinMatchesState);
@@ -68,64 +67,41 @@ const client = z
 
 const listQuery = z.object({ active: queryFlag.optional() }).strict();
 
-/* ── Company profiles ──────────────────────────────────────────────────────────────────────────────────────────────── */
+/* ── The company ───────────────────────────────────────────────────────────────────────────────────────────────────── */
 billingApi.get(
-  '/company-profiles',
-  { auth: 'user', can: 'settings.view', summary: 'Company profiles (the seller on tax invoices), the default first', query: listQuery },
-  async (c) => ok(c.res, await companyProfilesService.list(c.query)),
-);
-billingApi.post(
-  '/company-profiles',
-  { auth: 'user', can: 'settings.configure', summary: 'Adds a company profile (the first one becomes the default)', status: 201, body: company },
-  async (c) => created(c.res, await companyProfilesService.create(by(c), c.body), 'Company profile saved'),
-);
-billingApi.get(
-  '/company-profiles/:id',
-  { auth: 'user', can: 'settings.view', summary: 'One company profile', params: idParams, notFound: 'Company profile not found' },
-  async (c) => ok(c.res, await companyProfilesService.get(c.params.id)),
+  '/company',
+  { auth: 'user', can: 'settings.view', summary: 'The company: the seller on tax invoices (null until it is entered)' },
+  async ({ res }) => ok(res, await companyService.get()),
 );
 billingApi.put(
-  '/company-profiles/:id',
-  { auth: 'user', can: 'settings.configure', summary: 'Replaces a company profile (invoices already issued keep what they printed)', params: idParams, notFound: 'Company profile not found', body: company },
-  async (c) => ok(c.res, await companyProfilesService.update(by(c), c.params.id, c.body), 'Company profile saved'),
-);
-billingApi.post(
-  '/company-profiles/:id/make-default',
-  { auth: 'user', can: 'settings.configure', summary: 'Makes a company profile the seller of new invoices', params: idParams, notFound: 'Company profile not found' },
-  async (c) => ok(c.res, await companyProfilesService.makeDefault(by(c), c.params.id), 'Default company profile changed'),
+  '/company',
+  { auth: 'user', can: 'settings.configure', summary: 'Saves the company (invoices already issued keep what they printed)', body: company },
+  async (c) => ok(c.res, await companyService.save(by(c), c.body), 'Company saved'),
 );
 
 const logoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: Math.min(env.UPLOAD_MAX_MB, 2) * 1024 * 1024, files: 1, fields: 2 } });
 billingApi.post(
-  '/company-profiles/:id/logo',
+  '/company/logo',
   {
     auth: 'user',
     can: 'settings.configure',
     summary: 'Sets the logo printed on new invoices (PNG or JPG, at most 2 MB)',
-    params: idParams,
-    notFound: 'Company profile not found',
     multipart: { receive: logoUpload.single('file'), description: 'Field: `file` (the logo image)' },
   },
   async (c) => {
     if (!c.req.file) throw AppError.validation([{ field: 'file', message: 'Choose an image' }]);
-    ok(c.res, await companyProfilesService.setLogo(by(c), c.params.id, c.req.file), 'Logo saved');
+    ok(c.res, await companyService.setLogo(by(c), c.req.file), 'Logo saved');
   },
 );
-billingApi.delete(
-  '/company-profiles/:id/logo',
-  { auth: 'user', can: 'settings.configure', summary: 'Removes the logo (from new invoices)', params: idParams, notFound: 'Company profile not found' },
-  async (c) => ok(c.res, await companyProfilesService.removeLogo(by(c), c.params.id), 'Logo removed'),
+billingApi.delete('/company/logo', { auth: 'user', can: 'settings.configure', summary: 'Removes the logo (from new invoices)' }, async (c) =>
+  ok(c.res, await companyService.removeLogo(by(c)), 'Logo removed'),
 );
-billingApi.get(
-  '/company-profiles/:id/logo',
-  { auth: 'user', can: 'settings.view', summary: 'The logo of a company profile', params: idParams, notFound: 'Company profile not found', file: 'The image' },
-  async (c) => {
-    const l = await companyProfilesService.logo(c.params.id);
-    c.res.setHeader('Content-Type', l.mime_type);
-    c.res.setHeader('X-Content-Type-Options', 'nosniff');
-    c.res.end(l.bytes);
-  },
-);
+billingApi.get('/company/logo', { auth: 'user', can: 'settings.view', summary: 'The logo of the company', file: 'The image' }, async (c) => {
+  const l = await companyService.logo();
+  c.res.setHeader('Content-Type', l.mime_type);
+  c.res.setHeader('X-Content-Type-Options', 'nosniff');
+  c.res.end(l.bytes);
+});
 
 /* ── Clients ───────────────────────────────────────────────────────────────────────────────────────────────────────── */
 billingApi.get(

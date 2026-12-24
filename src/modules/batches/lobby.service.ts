@@ -5,7 +5,6 @@ import { clientOrderSql, orderFallbacks, pickOrder, type OrderFrom } from './eng
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
-import { getSettings } from '../settings/settings';
 import { needsOf, WAITING_COLUMNS, type Need, type WaitingBatch } from './start';
 
 /*
@@ -35,8 +34,6 @@ interface LobbyRow extends WaitingBatch {
   /* What the Configure form fills in when the batch has none: the client's, else the last one entered on a batch, else on a client. */
   suggested_engagement_order: string | null;
   suggested_from: OrderFrom | null;
-  /* Q-65: each started batch is configured on its own (setting configure_each_batch); false = by its course. */
-  each_batch: boolean;
   /* What its invoicing follows, once configured. */
   configured: {
     revision: number;
@@ -101,7 +98,7 @@ export const lobbyService = {
     }
     const from = `${FROM} WHERE ${where.join(' AND ')}`;
     const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
-    const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions' | 'suggested_engagement_order' | 'suggested_from' | 'each_batch'>>(
+    const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions' | 'suggested_engagement_order' | 'suggested_from'>>(
       `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
               p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at,
               CASE WHEN s.revision IS NULL THEN 'WAITING' ELSE 'CONFIGURED' END AS state, ${TERMS} AS configured,
@@ -115,10 +112,9 @@ export const lobbyService = {
     );
     const data: LobbyRow[] = [];
     const fallbacks = await orderFallbacks(database());
-    const each_batch = (await getSettings()).configure_each_batch;
     for (const row of list) {
       const s = pickOrder(row.client_engagement_order, fallbacks);
-      const b = { ...row, suggested_engagement_order: s.order, suggested_from: s.from, each_batch };
+      const b = { ...row, suggested_engagement_order: s.order, suggested_from: s.from };
       data.push(b.state === 'CONFIGURED' ? { ...b, needs: [], suggestions: [] } : { ...b, needs: await needsOf(database(), b), suggestions: b.course_id ? [] : await suggest(b) });
     }
     return { data, meta: pageMeta(q.page, q.limit, total) };
@@ -187,7 +183,7 @@ export const lobbyService = {
       });
     } catch (err) {
       const c = violated(err);
-      if (c === 'uq_courses_name') throw AppError.duplicate('A course with this name and category already exists. Choose it, or give the new one a category.');
+      if (c === 'uq_courses_name') throw AppError.duplicate('This course already exists here. Choose it, or give the new one another name.');
       if (c === 'uq_batches_name') throw AppError.duplicate('This course already has a batch with the same name.');
       throw err;
     }

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { MILESTONE_STATUSES } from '../../domain/milestones/types';
-import { Api, by } from '../../http/api';
+import { Api, by, record } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { created, ok } from '../../http/respond';
 import { AppError } from '../../http/errors';
@@ -177,6 +177,7 @@ invoicesApi.get(
   },
   async (c) => {
     const d = await invoicesService.download(c.params.id);
+    await record(c, { action: c.query.inline === 'true' ? 'invoice.open' : 'invoice.download', entity: 'invoice', recordId: c.params.id, after: { invoice_number: d.invoice_number } });
     c.res.setHeader('Content-Type', d.mime_type);
     c.res.setHeader('Content-Length', String(d.size_bytes));
     c.res.setHeader('Content-Disposition', `${c.query.inline === 'true' ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(d.file_name)}`);

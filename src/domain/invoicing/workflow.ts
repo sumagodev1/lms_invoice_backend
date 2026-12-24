@@ -2,17 +2,11 @@ import { displayDate } from '../../lib/format';
 import { dec, money, percentOf, type Amount, type Dec } from '../../lib/money';
 import { valuePerStudent, type RateTerms } from './calculation';
 import { renderDescription, type AnnexureRules } from './rules';
-import {
-  KIND_LABEL,
-  TYPE_LABEL,
-  type EligibilityContext,
-  type MilestoneTerms,
-  type VerificationKind,
-} from '../milestones/types';
+import { TYPE_LABEL, type EligibilityContext, type MilestoneTerms } from '../milestones/types';
 
 /*
  * What an Annexure's invoice-generation service provides (PRD §7.6). Annexure 1 and 2 each have their
- * own service (annexure1.ts, annexure2.ts) and every Annexure a user adds has standard.ts, working by its own configured rules: milestone types, verifications, structure and invoice
+ * own service (annexure1.ts, annexure2.ts) and every Annexure a user adds has standard.ts, working by its own configured rules: milestone types, structure and invoice
  * text. They share only the helpers below and the common services (numbering, PDF, payments, audit).
  */
 export interface AnnexureWorkflow {
@@ -59,32 +53,25 @@ export interface InvoiceLine {
 }
 
 /*
- * The verifications a milestone needs: those its type always needs, plus those its configuration adds. Where invoices do not wait
- * for verifications (`verify` false) only the placement remains: it is the condition itself, as it says how many were placed.
+ * Whether a milestone waits for the approved placement of its batch: every placement milestone, and one whose configuration or
+ * terms, made before, ask for it. Any other milestone needs only its own condition, such as its day (OPEN_QUESTIONS Q-63).
  */
-export function neededKinds(rules: AnnexureRules, m: Pick<MilestoneTerms, 'eligibility_type' | 'required_verifications'>, verify: boolean): VerificationKind[] {
-  const all = [...new Set([...(rules.milestone_types[m.eligibility_type] ?? []), ...m.required_verifications])];
-  return verify ? all : all.filter((k) => k === 'PLACEMENT');
-}
+export const needsPlacement = (rules: AnnexureRules, m: Pick<MilestoneTerms, 'eligibility_type' | 'required_verifications'>): boolean =>
+  m.eligibility_type === 'PLACEMENT' || !!rules.milestone_types[m.eligibility_type]?.includes('PLACEMENT') || m.required_verifications.includes('PLACEMENT');
 
-/* Shared: each needed verification approved (or only submitted, when the milestone needs no approval), with its documents. */
-export function verificationBlockers(kinds: VerificationKind[], m: MilestoneTerms, ctx: EligibilityContext): string[] {
-  /* Documents belong to a verification: without one there is nowhere to put them. */
-  if (!ctx.verify && !kinds.length) return [];
+/* Shared: the placement approved (or only submitted, when the milestone needs no approval), with the documents asked for. */
+export function verificationBlockers(m: MilestoneTerms, ctx: EligibilityContext): string[] {
   const out: string[] = [];
-  for (const kind of kinds) {
-    const v = ctx.verifications.get(kind);
-    if (!v) out.push(`${KIND_LABEL[kind]} verification has not been submitted`);
-    else if (v.status !== 'APPROVED' && m.requires_approval) out.push(`${KIND_LABEL[kind]} verification is waiting for approval`);
-  }
-  const attached = new Set(kinds.flatMap((k) => ctx.verifications.get(k)?.documents ?? []));
-  for (const d of m.required_documents) if (!attached.has(d.code)) out.push(`Document missing: ${d.label}`);
+  const v = ctx.placement;
+  if (!v) out.push('Placement verification has not been submitted');
+  else if (v.status !== 'APPROVED' && m.requires_approval) out.push('Placement verification is waiting for approval');
+  for (const d of m.required_documents) if (!v?.documents.includes(d.code)) out.push(`Document missing: ${d.label}`);
   return out;
 }
 
 /* Shared: the placement condition of PRD §6.2 against this milestone's own threshold. */
 export function placementBlockers(m: MilestoneTerms, ctx: EligibilityContext): string[] {
-  const v = ctx.verifications.get('PLACEMENT');
+  const v = ctx.placement;
   if (!m.placement_threshold) return ['No placement threshold is configured for this milestone'];
   if (!v || v.placement_percentage === null) return [];
   return dec(v.placement_percentage).lt(m.placement_threshold)
@@ -93,18 +80,14 @@ export function placementBlockers(m: MilestoneTerms, ctx: EligibilityContext): s
 }
 
 /*
- * Shared: what stops a milestone by its type. Training must have commenced for a commencement milestone; a mid-course one needs
- * the course dates; a placement one must reach its threshold. The verifications are those the Annexure's rules ask for.
+ * Shared: what stops a milestone by its type, besides its day: a mid-course one needs the course dates, a placement one its
+ * approved placement, which must reach the threshold.
  */
 export function typeBlockers(rules: AnnexureRules, m: MilestoneTerms, ctx: EligibilityContext): string[] {
   const out: string[] = [];
   if (m.eligibility_type === 'MID_COURSE' && (!ctx.batch.start_date || !ctx.batch.end_date))
     out.push('The course duration is not available (start and end dates are needed)');
-  out.push(...verificationBlockers(neededKinds(rules, m, ctx.verify), m, ctx));
-  if (m.eligibility_type === 'COMMENCEMENT') {
-    const v = ctx.verifications.get('COMMENCEMENT');
-    if (v && v.event_date > ctx.today) out.push(`Training commences on ${displayDate(v.event_date)}`);
-  }
+  if (needsPlacement(rules, m)) out.push(...verificationBlockers(m, ctx));
   if (m.eligibility_type === 'PLACEMENT') out.push(...placementBlockers(m, ctx));
   return out;
 }

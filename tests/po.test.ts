@@ -274,14 +274,12 @@ describe('PO generation', () => {
     expect((await t.as('super').delete(`/po-templates/${program.templateId}`, { reason: 'Test' })).status).toBe(409);
   });
 
-  it('values the PO on the approved candidates when the setting says so, and starts a new counter in a new financial year', async () => {
-    expect((await t.as('super').patch('/settings', { po_quantity_basis: 'APPROVED_ELSE_ORIGINAL' })).status).toBe(200);
+  it('values the PO on the batch quantity, and starts a new counter in a new financial year', async () => {
     const b = await approvedBatch(t, 'ANNEXURE_2', { approved_quantity: 28 });
     setToday('2027-04-02');
     const r = await t.as('user').post(`/batches/${b.batchId}/purchase-orders`);
     expect(r.status).toBe(201);
-    expect(r.body.data).toMatchObject({ po_number: 'SARTHI/PO/2027-28/0001', quantity: 28, total_amount: '280000.00' });
+    expect(r.body.data).toMatchObject({ po_number: 'SARTHI/PO/2027-28/0001', quantity: 30, total_amount: '300000.00' });
     setToday('2026-12-18');
-    await t.as('super').patch('/settings', { po_quantity_basis: 'ORIGINAL' });
   });
 });

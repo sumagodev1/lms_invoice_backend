@@ -6,7 +6,7 @@ import { AppError } from './errors';
 
 /*
  * The signed-in user, read again on every request so that a change of role or permissions works at once. The Super Admin role
- * may do everything; any other user what their role and their own grants and denials give (rbac/permissions.ts).
+ * may do everything; any other user what their role gives (rbac/permissions.ts).
  */
 export interface User {
   id: string;
@@ -30,7 +30,6 @@ interface UserRow {
   is_super: boolean;
   role_active: boolean;
   role_permissions: string[] | null;
-  own: { permission: string; allowed: boolean }[] | null;
 }
 
 /* An active user with their role and permissions (null = no such user, or switched off). */
@@ -38,9 +37,7 @@ export async function loadUser(id: string, db?: Db): Promise<(User & { passwordC
   const u = await one<UserRow>(
     `SELECT u.id, u.name, u.email, u.password_changed_at,
             r.id AS role_id, r.name AS role_name, r.is_super, (r.is_active AND r.deleted_at IS NULL) AS role_active,
-            (SELECT json_agg(p.permission) FROM role_permissions p WHERE p.role_id = r.id) AS role_permissions,
-            (SELECT json_agg(json_build_object('permission', o.permission, 'allowed', o.allowed))
-               FROM user_permissions o WHERE o.user_id = u.id) AS own
+            (SELECT json_agg(p.permission) FROM role_permissions p WHERE p.role_id = r.id) AS role_permissions
      FROM users u JOIN roles r ON r.id = u.role_id
      WHERE u.id = $1 AND u.is_active AND u.deleted_at IS NULL`,
     [id],
@@ -54,10 +51,7 @@ export async function loadUser(id: string, db?: Db): Promise<(User & { passwordC
     roleId: u.role_id,
     roleName: u.role_name,
     isSuper: u.is_super && u.role_active,
-    permissions: effectivePermissions(
-      { isSuper: u.is_super, isActive: u.role_active, permissions: u.role_permissions ?? [] },
-      u.own ?? [],
-    ),
+    permissions: effectivePermissions({ isSuper: u.is_super, isActive: u.role_active, permissions: u.role_permissions ?? [] }),
     passwordChangedAt: u.password_changed_at,
   };
 }

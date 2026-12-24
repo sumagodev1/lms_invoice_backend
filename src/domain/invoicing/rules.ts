@@ -2,17 +2,24 @@ import type { EligibilityType, VerificationKind } from '../milestones/types';
 
 /*
  * What an authorised user configures of an Annexure, next to its milestones (PRD §7.1, OPEN_QUESTIONS Q-42): which milestone
- * types it uses and the verifications each always needs, and the rules on their order. Kept on the Annexure type; a batch
+ * types it uses, and the rules on their order. Kept on the Annexure type; a batch
  * takes a copy into its snapshot, so a later change never reaches a batch whose financial workflow has started (§7.2).
  * Each Annexure service has its own default, used for batches whose snapshot is older than these rules.
  */
 export interface AnnexureRules {
+  /* The types it uses. The list of each may name PLACEMENT; other kinds, from before, ask for nothing any more (Q-68). */
   milestone_types: Partial<Record<EligibilityType, VerificationKind[]>>;
   /* The type of the first milestone (a custom one may also come first); null: any. */
   first_milestone: EligibilityType | null;
   /* There is at most one placement milestone, and it is the last one. */
   placement_last: boolean;
 }
+
+/* The rules without the kinds that are not verified any more: rules saved before still name them. */
+export const placementOnly = (r: AnnexureRules): AnnexureRules => ({
+  ...r,
+  milestone_types: Object.fromEntries(Object.entries(r.milestone_types).map(([type, kinds]) => [type, (kinds ?? []).filter((k) => k === 'PLACEMENT')])),
+});
 
 /* An Annexure as its service needs it: from the Annexure type, or from a batch's snapshot. */
 export interface AnnexureSource {

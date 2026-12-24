@@ -3,11 +3,11 @@ import type { AddressInfo } from 'node:net';
 import type request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
-import { annexureId, createTestContext, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, needVerifications, type TestContext } from './helpers/app';
+import { annexureId, createTestContext, makeCourse, makeFinancialConfig, milestonesOf, type RoleKey, type TestContext } from './helpers/app';
 
 /*
- * One batch through the whole workflow of PRD §21, each step by the role that does it: API → approval → PO → verification →
- * quantity → tax invoice → payments → dashboard and reports. Then everything it was made from is changed, and what was issued
+ * One batch through the whole workflow of PRD §21, each step by the role that does it: API → approval → PO → quantity →
+ * tax invoice → payments → placement → dashboard and reports. Then everything it was made from is changed, and what was issued
  * must stay exactly as it was. The last test checks that each event of PRD §23 left its audit row.
  *
  * Test rate 10,000 + 18% GST, 30 students, 01 Jan – 31 Mar 2027, client in the same state.
@@ -36,16 +36,15 @@ const bytesOf = async (who: RoleKey, url: string): Promise<Buffer> => {
   expect(r.status).toBe(200);
   return r.body as Buffer;
 };
-const verify = async (kind: string, event_date: string, extra: object = {}, evidence?: string) => {
-  const v = await must(t.as('user').post(`/batches/${batchId}/verifications`, { kind, event_date, ...extra }));
-  if (evidence) await must(t.as('user').post(`/verifications/${v.id}/documents`).field('kind', evidence).attach('file', PDF, 'evidence.pdf'));
+const place = async (employed: number, self_employed: number, in_both: number) => {
+  const v = await must(t.as('user').post(`/batches/${batchId}/verifications`, { event_date: '2027-06-30', placement: { successful_candidates: 28, employed, self_employed, in_both } }));
+  await must(t.as('user').post(`/verifications/${v.id}/documents`).field('kind', 'placement_evidence').attach('file', PDF, 'evidence.pdf'));
   return v;
 };
 const keep = async (what: string, url: string) => issued.push({ what, url, bytes: await bytesOf('user', url) });
 
 beforeAll(async () => {
   t = await createTestContext();
-  await needVerifications(t);
   const record = {
     batchId: 'EXT-WF-1', batchName: 'Workflow Batch', course: { code: 'WF1' }, qty: 30, dates: { start: '01/01/2027', end: '31/03/2027' }, annexure: 'annexure_1',
   };
@@ -75,11 +74,11 @@ describe('the end-to-end workflow (PRD §21)', () => {
     const list = await t.as('user').get('/batches?search=workflow');
     expect(list.body.data).toMatchObject([{ status: 'DRAFT', source: 'API', batch_quantity: 30 }]);
     batchId = list.body.data[0].id;
-    await must(t.as('admin').patch(`/batches/${batchId}`, { remarks: 'Checked against the batch register' }));
+    await must(t.as('admin').patch(`/batches/${batchId}`, { remarks: 'Checked against the batch register', engagement_order: 'TEST/WO/01 dated 01/12/2026' }));
   });
 
   it('3–4: approval makes the milestones; the PO comes from the active template', async () => {
-    await must(t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
+    await must(t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
     await must(t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' }));
     const template = (await must(
       t.as('super').post('/po-templates', { code: 'STD', name: 'Standard', content: { company_name: 'Test Vendor Pvt Ltd', company_address: '1 Test Road, Pune', number_format: 'SARTHI/PO/{FY}/{SEQ:4}' } }),
@@ -93,13 +92,11 @@ describe('the end-to-end workflow (PRD §21)', () => {
     await keep('PO', `/purchase-orders/${po.id}/download`);
   });
 
-  it('5–8: M1 is verified, its quantity corrected, and its invoice issued by the invoicing user', async () => {
-    setToday('2027-01-05');
-    const v = await verify('COMMENCEMENT', '2027-01-01');
+  it('5–8: M1 waits for its day, its quantity is corrected, and its invoice issued by the invoicing user', async () => {
     const m1 = (await milestonesOf(t, batchId))[0]!;
     expect(m1.can_generate).toBe(false);
     expect((await t.as('user').post(`/batch-milestones/${m1.id}/invoices`)).status).toBe(409);
-    await must(t.as('admin').post(`/verifications/${v.id}/approve`, {}));
+    setToday('2027-01-05');
     await must(t.as('user').patch(`/batch-milestones/${m1.id}/invoice-quantity`, { quantity: 28, reason: 'Two did not join' }));
     const grid = await t.as('user').get('/invoicing/batches');
     expect(grid.body.data[0].milestones[0]).toMatchObject({ code: 'M1', can_generate: true, invoice_quantity: 28 });
@@ -122,12 +119,8 @@ describe('the end-to-end workflow (PRD §21)', () => {
     expect(grid.data[0].milestones[0]).toMatchObject({ amounts: null, quantity_change: { previous_quantity: 30, new_quantity: 28 }, invoice: { received: '165200.00', outstanding: '0.00' } });
   });
 
-  it('6–8 again: M2 on completion and certification; M3 only once 75% are placed', async () => {
+  it('6–8 again: M2 on completion; M3 only once 75% are placed', async () => {
     setToday('2027-04-01');
-    for (const kind of ['COMPLETION', 'CERTIFICATION']) {
-      const v = await verify(kind, '2027-03-31');
-      await must(t.as('admin').post(`/verifications/${v.id}/approve`, {}));
-    }
     const m2 = (await milestonesOf(t, batchId))[1]!;
     const inv = await must(t.as('user').post(`/batch-milestones/${m2.id}/invoices`));
     /* Its own quantity (BR-17): the 28 of M1 is not carried over. */
@@ -135,9 +128,9 @@ describe('the end-to-end workflow (PRD §21)', () => {
     await keep('M2 invoice', `/invoices/${inv.id}/download`);
 
     setToday('2027-07-15');
-    const wrong = await verify('PLACEMENT', '2027-06-30', { placement: { successful_candidates: 28, employed: 10, self_employed: 2, in_both: 0 } }, 'placement_evidence');
+    const wrong = await place(10, 2, 0);
     await must(t.as('admin').post(`/verifications/${wrong.id}/reject`, { reason: 'The list is incomplete' }));
-    const v = await verify('PLACEMENT', '2027-06-30', { placement: { successful_candidates: 28, employed: 18, self_employed: 4, in_both: 1 } }, 'placement_evidence');
+    const v = await place(18, 4, 1);
     await must(t.as('admin').post(`/verifications/${v.id}/approve`, {}));
     expect((await milestonesOf(t, batchId))[2]).toMatchObject({ status: 'DUE', can_generate: true, blockers: [] });
   });
@@ -151,7 +144,7 @@ describe('the end-to-end workflow (PRD §21)', () => {
 });
 
 describe('what was issued stays as it was (BR-18, BR-20)', () => {
-  it('after the rate, the template, the company profile and the Annexure name change', async () => {
+  it('after the rate, the template, the company and the Annexure name change', async () => {
     const annexure = await annexureId(t.db, 'ANNEXURE_1');
     const next = await must(t.as('super').post(`/financial-configs/${financialId}/new-version`));
     await must(
@@ -161,8 +154,7 @@ describe('what was issued stays as it was (BR-18, BR-20)', () => {
     const version = await must(t.as('super').post(`/po-templates/${templateId}/versions`, {}));
     await must(t.as('super').put(`/po-template-versions/${version.id}`, { company_name: 'Renamed Vendor Pvt Ltd', company_address: '99 New Road, Pune', number_format: 'NEW/PO/{FY}/{SEQ:4}' }));
     await must(t.as('super').post(`/po-template-versions/${version.id}/activate`, { reason: 'New letterhead' }));
-    const profile = (await t.as('super').get('/company-profiles')).body.data[0] as Json;
-    await must(t.as('super').put(`/company-profiles/${profile.id}`, { name: 'Renamed Vendor Pvt Ltd', address: '99 New Road, Pune', state: 'Maharashtra', state_code: '27' }));
+    await must(t.as('super').put('/company', { name: 'Renamed Vendor Pvt Ltd', address: '99 New Road, Pune', state: 'Maharashtra', state_code: '27' }));
     await must(t.as('super').patch(`/annexure-types/${annexure}`, { name: 'Annexure One' }));
     const set = (await t.as('super').get(`/milestone-configs?annexure_type_id=${annexure}`)).body.data[0] as Json;
     await must(t.as('super').post(`/milestone-configs/${set.id}/new-version`));

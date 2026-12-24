@@ -8,14 +8,14 @@ import { taxBreakup, type RateTerms } from '../src/domain/invoicing/calculation'
 import type { AnnexureWorkflow } from '../src/domain/invoicing/workflow';
 import type { MilestoneTerms } from '../src/domain/milestones/types';
 import { renderNumber } from '../src/domain/numbering';
+import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
 import { dec } from '../src/lib/money';
-import { approvedBatch, createTestContext, milestonesOf, needVerifications, type TestContext } from './helpers/app';
+import { approvedBatch, createTestContext, milestonesOf, type TestContext } from './helpers/app';
 
 let t: TestContext;
 beforeAll(async () => {
   t = await createTestContext();
-  await needVerifications(t);
 });
 afterAll(() => setToday('2026-12-18'));
 
@@ -53,14 +53,8 @@ const CLIENT = {
 };
 const OTHER_STATE = { ...CLIENT, name: 'Test Client (other state)', state: 'Karnataka', state_code: '29', gstin: '29CCCCC2222C1Z5' };
 
+const PLACED = { event_date: '2027-06-30', placement: { successful_candidates: 20, employed: 18, self_employed: 0, in_both: 0 } };
 const submit = (batchId: string, body: object) => t.as('user').post(`/batches/${batchId}/verifications`, body);
-async function verified(batchId: string, kind: string, eventDate: string) {
-  const v = await submit(batchId, { kind, event_date: eventDate });
-  if (v.status !== 201) throw new Error(JSON.stringify(v.body));
-  const a = await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
-  if (a.status !== 200) throw new Error(JSON.stringify(a.body));
-  return v.body.data.id as string;
-}
 
 describe('Annexure-specific calculation (PRD §7.5, §9.2)', () => {
   const fin: RateTerms = { fee_per_student: '20000.00', fee_includes_gst: false, pricing_method: 'PER_CANDIDATE', billing_units: null, tax_treatment: 'TAXABLE', gst_rate: '18.00' };
@@ -95,9 +89,9 @@ describe('Annexure-specific calculation (PRD §7.5, §9.2)', () => {
   });
 });
 
-describe('company profile and clients', () => {
+describe('the company and clients', () => {
   it('validates GSTIN, state code and bank details, and keeps them to the settings permission', async () => {
-    const bad = await t.as('super').post('/company-profiles', { ...COMPANY, gstin: '29AAAAA0000A1Z5', bank_ifsc: 'BAD' });
+    const bad = await t.as('super').put('/company', { ...COMPANY, gstin: '29AAAAA0000A1Z5', bank_ifsc: 'BAD' });
     expect(bad.status).toBe(422);
     expect(bad.body.error.details.map((d: { field: string }) => d.field).sort()).toEqual(['body.bank_ifsc', 'body.gstin']);
     expect((await t.as('user').post('/clients', CLIENT)).status).toBe(403);
@@ -109,20 +103,22 @@ describe('Annexure 1 invoicing', () => {
   let batchId: string;
   let m1: string;
   let firstId: string;
-  let commencement: string;
 
-  it('waits for the company profile and client before issuing', async () => {
+  it('waits for the company and the client before issuing', async () => {
     ({ batchId } = await approvedBatch(t, 'ANNEXURE_1'));
     setToday('2027-01-05');
-    commencement = await verified(batchId, 'COMMENCEMENT', '2027-01-02');
+    await runJob(jobOf('milestone-refresh')!);
     m1 = (await milestonesOf(t, batchId))[0]!.id;
     const r = await t.as('user').post(`/batch-milestones/${m1}/invoices`);
     expect(r.status).toBe(409);
-    expect(r.body.message).toMatch(/company profile/);
+    expect(r.body.message).toMatch(/Enter the company/);
 
-    const co = await t.as('super').post('/company-profiles', COMPANY);
-    expect(co.status).toBe(201);
-    expect(co.body.data.is_default).toBe(true);
+    const co = await t.as('super').put('/company', COMPANY);
+    expect(co.status).toBe(200);
+    /* Saved again it is the same one: there is only one company. */
+    const again = await t.as('super').put('/company', { ...COMPANY, phone: '000-0000000' });
+    expect(again.body.data).toMatchObject({ id: co.body.data.id, phone: '000-0000000' });
+    expect((await t.as('super').get('/company')).body.data.id).toBe(co.body.data.id);
     const cl = await t.as('super').post('/clients', CLIENT);
     expect(cl.body.data.is_default).toBe(true);
     const other = await t.as('super').post('/clients', OTHER_STATE);
@@ -221,7 +217,7 @@ describe('Annexure 1 invoicing', () => {
       received: '0.00',
       outstanding: '165200.00',
       payment_status: 'PAYMENT_PENDING',
-      po_reference: null,
+      po_reference: 'TEST/PO/0',
     });
     const c = r.body.data.content;
     expect(c.line.description).toMatch(/– Annexure 1 – Milestone 1 \(Training Commencement\) – Duration 3 months$/);
@@ -244,7 +240,7 @@ describe('Annexure 1 invoicing', () => {
     expect(createHash('sha256').update(file.body as Buffer).digest('hex')).toBe(stored.sha256);
   });
 
-  it('refuses a second invoice, a quantity change after issue, a milestone not yet due, and withdrawing the verification it relied on', async () => {
+  it('refuses a second invoice, a quantity change after issue, and a milestone not yet due', async () => {
     const again = await t.as('user').post(`/batch-milestones/${m1}/invoices`);
     expect(again.status).toBe(409);
     expect(again.body.error.code).toBe('DUPLICATE');
@@ -252,12 +248,24 @@ describe('Annexure 1 invoicing', () => {
     const m2 = (await milestonesOf(t, batchId))[1]!.id;
     const early = await t.as('user').post(`/batch-milestones/${m2}/invoices`);
     expect(early.status).toBe(409);
-    expect(early.body.error.details.map((d: { message: string }) => d.message)).toEqual(
-      expect.arrayContaining(['Not due before 31/03/2027', 'Completion verification has not been submitted']),
-    );
-    const w = await t.as('admin').post(`/verifications/${commencement}/withdraw`, { reason: 'Wrong date entered' });
+    expect(early.body.error.details.map((d: { message: string }) => d.message)).toEqual(['Not due before 31/03/2027']);
+  });
+
+  it('keeps the placement an invoice was issued on', async () => {
+    const other = (await approvedBatch(t, 'ANNEXURE_1')).batchId;
+    setToday('2027-07-01');
+    const v = await submit(other, PLACED);
+    await t.as('user').post(`/verifications/${v.body.data.id}/documents`).field('kind', 'PLACEMENT_EVIDENCE').attach('file', Buffer.from('%PDF-1.4\n% test\n%%EOF\n'), 'placed.pdf');
+    expect((await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {})).status).toBe(200);
+    const m3 = (await milestonesOf(t, other))[2]!;
+    expect(m3).toMatchObject({ can_generate: true, blockers: [] });
+    const inv = await t.as('user').post(`/batch-milestones/${m3.id}/invoices`);
+    expect(inv.status, JSON.stringify(inv.body)).toBe(201);
+    expect((await t.as('user').get(`/batch-milestones/${m3.id}/details`)).body.data).toMatchObject({ milestone: { needs_placement: true }, approvals: [{ status: 'APPROVED', placement_percentage: '90.00', decided_by_name: 'Test admin' }] });
+    const w = await t.as('admin').post(`/verifications/${v.body.data.id}/withdraw`, { reason: 'Recounted' });
     expect(w.status).toBe(409);
-    expect(w.body.message).toMatch(/INV\/2026-27\/0001/);
+    expect(w.body.message).toContain(inv.body.data.invoice_number);
+    setToday('2027-01-05');
   });
 
   it('cancels with a reason (kept, unchangeable) and issues a replacement with a new number', async () => {
@@ -283,7 +291,7 @@ describe('Annexure 1 invoicing', () => {
       'INV/2026-27/0002 ISSUED',
       'INV/2026-27/0001 CANCELLED',
     ]);
-    expect(details.body.data.approvals[0]).toMatchObject({ kind: 'COMMENCEMENT', status: 'APPROVED', decided_by_name: 'Test admin' });
+    expect(details.body.data.approvals).toEqual([]);
     expect(details.body.data.amounts).toMatchObject({ from: 'INVOICE', total: '159300.00' });
 
     const h = await t.as('admin').get(`/invoices/${firstId}/history`);
@@ -301,7 +309,6 @@ describe('Annexure 1 invoicing', () => {
     expect(r.body.message).toMatch(/Not eligible: Placement below 75%/);
 
     const other = await approvedBatch(t, 'ANNEXURE_1');
-    await verified(other.batchId, 'COMMENCEMENT', '2027-01-02');
     await t.as('super').post(`/batches/${other.batchId}/cancel`, { reason: 'Batch dropped' });
     const om1 = (await milestonesOf(t, other.batchId))[0]!;
     expect(om1.status).toBe('CANCELLED');
@@ -315,7 +322,7 @@ describe('Annexure 2 invoicing', () => {
     const other = clients.find((c) => c.state_code === '29')!;
     const { batchId } = await approvedBatch(t, 'ANNEXURE_2', { client_id: other.id, client_po_number: '4500000001', client_po_line_item: '10' });
     setToday('2027-02-16');
-    await verified(batchId, 'MID_COURSE', '2027-02-15');
+    await runJob(jobOf('milestone-refresh')!);
     const m1 = (await milestonesOf(t, batchId))[0]!;
     expect(m1).toMatchObject({ expected_date: '2027-02-15', status: 'DUE', can_generate: true });
     const r = await t.as('user').post(`/batch-milestones/${m1.id}/invoices`);
@@ -352,7 +359,6 @@ describe('Annexure 2 invoicing', () => {
 
   it('stops instead of issuing a number that has become too long', async () => {
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
-    await verified(batchId, 'COMMENCEMENT', '2027-01-02');
     const m1 = (await milestonesOf(t, batchId))[0]!;
     const last = async (n: number) => t.db.query("UPDATE number_sequences SET last_value = $1 WHERE series = 'INVOICE' AND scope = 'INV/2026-27/{SEQ}'", [n]);
     const before = (await t.db.query<{ n: number }>("SELECT last_value AS n FROM number_sequences WHERE series = 'INVOICE' AND scope = 'INV/2026-27/{SEQ}'")).rows[0]!.n;
@@ -367,7 +373,6 @@ describe('Annexure 2 invoicing', () => {
   it('prints the SAC code of the course, else the one in the settings, else none, and never changes an issued invoice', async () => {
     const issue = async () => {
       const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
-      await verified(batchId, 'COMMENCEMENT', '2027-01-02');
       return { courseId, milestone: (await milestonesOf(t, batchId))[0]!.id };
     };
     const generate = async (m: string) => (await t.as('user').post(`/batch-milestones/${m}/invoices`)).body.data;

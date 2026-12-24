@@ -12,7 +12,7 @@ import { workflowOf } from '../invoicing';
 import type { AnnexureRules } from '../invoicing/rules';
 import { expectedDate, onBatchEnd } from './dates';
 import { commonBlockers, deriveStatus, type InvoiceSummary } from './status';
-import type { MilestoneTerms, VerificationKind, VerificationState } from './types';
+import type { MilestoneTerms, PlacementState } from './types';
 
 /*
  * The milestone engine (PRD §21 step 4, §19):
@@ -125,8 +125,9 @@ export async function resolveTerms(db: Db, b: BatchRow): Promise<{ terms: Terms 
   return { terms: { annexure, program, course, financial, milestone_set: set, milestones } };
 }
 
-const defaultQuantity = (b: BatchRow, s: Settings): number =>
-  s.invoice_quantity_default === 'APPROVED_ELSE_ORIGINAL' && b.approved_quantity && b.approved_quantity > 0
+/* Q-1: the approved candidates once there are any, else the batch quantity. */
+const defaultQuantity = (b: BatchRow): number =>
+  b.approved_quantity && b.approved_quantity > 0
     ? b.approved_quantity
     : (b.batch_quantity ?? 0);
 
@@ -166,7 +167,7 @@ export async function initializeFinancialWorkflow(
     [b.id, r.terms.annexure.id, r.terms.financial.config_id, r.terms.milestone_set.id, json(r.terms), who?.id ?? null],
     db,
   ))!;
-  await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b, await getSettings(db)));
+  await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b));
   await audit(db, who, {
     action: 'batch.financial_snapshot',
     entity: 'batch',
@@ -266,7 +267,7 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
       );
   }
   const have = new Set(current.map((c) => c.sequence));
-  await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b, await getSettings(db)), new Set([...wanted].filter((s) => !have.has(s))));
+  await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b), new Set([...wanted].filter((s) => !have.has(s))));
   await audit(db, who, {
     action: 'batch.terms_revision',
     entity: 'batch',
@@ -299,20 +300,18 @@ interface Before {
   onEnd: boolean;
 }
 
-/* The live verifications of a batch, with the kinds of their documents and the placement %. */
-export async function verificationStates(db: Db, batchId: string): Promise<Map<VerificationKind, VerificationState>> {
-  const list = await rows<VerificationState>(
-    `SELECT v.kind, v.status, v.event_date,
+/* The live placement verification of a batch, with the kinds of its documents and the placement %. */
+export const placementState = (db: Db, batchId: string) =>
+  one<PlacementState>(
+    `SELECT v.status,
             coalesce((SELECT json_agg(DISTINCT d.kind) FROM documents d
                       WHERE d.owner_type = 'VERIFICATION' AND d.owner_id = v.id AND d.deleted_at IS NULL), '[]') AS documents,
             p.placement_percentage
      FROM milestone_verifications v LEFT JOIN placement_verifications p ON p.verification_id = v.id
-     WHERE v.batch_id = $1 AND v.status IN ('SUBMITTED', 'APPROVED')`,
+     WHERE v.batch_id = $1 AND v.kind = 'PLACEMENT' AND v.status IN ('SUBMITTED', 'APPROVED')`,
     [batchId],
     db,
   );
-  return new Map(list.map((v) => [v.kind, v]));
-}
 
 /*
  * Recomputes every milestone of a batch; writes only what changed. Returns the number of milestones changed. Locks the batch
@@ -332,7 +331,7 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
   if (!snapshots.length) return 0;
   const workflows = new Map(snapshots.map((s) => [s.id, workflowOf(s.annexure)]));
   const settings = await getSettings(db);
-  const verifications = await verificationStates(db, batchId);
+  const placement = await placementState(db, batchId);
   const invoices = await invoiceSummaries(db, batchId);
   const milestones = await rows<MilestoneRow>(
     `SELECT id, snapshot_id, ${ITEM_COLUMNS}, expected_date, invoice_quantity, invoice_quantity_source, status, can_generate, blockers, not_eligible
@@ -340,7 +339,7 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
     [batchId],
     db,
   );
-  const ctx = { today: when, verify: settings.invoice_needs_verification, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, verifications };
+  const ctx = { today: when, batch: { status: b.status, start_date: b.start_date, end_date: b.end_date }, placement };
   /* The system that has not said yet that the batch has ended (OPEN_QUESTIONS Q-54). */
   const runsIn = b.external_ended_at ? null : b.end_from;
   let changed = 0;
@@ -350,7 +349,7 @@ export async function refreshBatch(db: Db, batchId: string, when: string = today
     const invoice = invoices.get(m.id) ?? null;
     const before: Before | null = previous;
     const expected: string | null = invoice ? m.expected_date : expectedDate(m, b, before?.date);
-    const quantity = !invoice && m.invoice_quantity_source === 'DEFAULT' ? defaultQuantity(b, settings) || m.invoice_quantity : m.invoice_quantity;
+    const quantity = !invoice && m.invoice_quantity_source === 'DEFAULT' ? defaultQuantity(b) || m.invoice_quantity : m.invoice_quantity;
     /* Its days count from that invoice, so it cannot come first. A milestone that is not payable holds nothing up. */
     const waitsFor = m.date_method === 'DAYS_AFTER_PREVIOUS' && before?.waiting ? before.code : null;
     /* A milestone the Annexure puts on the end of the batch is not invoiced on a planned end date. */

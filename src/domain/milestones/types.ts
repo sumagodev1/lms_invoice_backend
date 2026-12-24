@@ -13,6 +13,7 @@ export type EligibilityType = (typeof ELIGIBILITY_TYPES)[number];
 export const DATE_METHODS = ['START_DATE', 'PERCENT_OF_DURATION', 'DAYS_FROM_START', 'END_DATE', 'DAYS_FROM_END', 'FIXED_DATE', 'DAYS_AFTER_PREVIOUS'] as const;
 export type DateMethod = (typeof DATE_METHODS)[number];
 
+/* Only PLACEMENT is verified (OPEN_QUESTIONS Q-68). The others are in configurations, terms and records made before that. */
 export const VERIFICATION_KINDS = ['COMMENCEMENT', 'MID_COURSE', 'COMPLETION', 'CERTIFICATION', 'ASSESSMENT', 'PLACEMENT', 'ATTENDANCE'] as const;
 export type VerificationKind = (typeof VERIFICATION_KINDS)[number];
 
@@ -54,21 +55,17 @@ export interface MilestoneTerms {
   payment_terms_days: number | null;
 }
 
-/* A verification of a batch as the eligibility checks see it. */
-export interface VerificationState {
-  kind: VerificationKind;
+/* The placement verification of a batch as the eligibility checks see it. */
+export interface PlacementState {
   status: 'SUBMITTED' | 'APPROVED';
-  event_date: string;
   documents: string[];
   placement_percentage: string | null;
 }
 
 export interface EligibilityContext {
   today: string;
-  /* Whether invoices wait for their verifications (the setting invoice_needs_verification, OPEN_QUESTIONS Q-63). */
-  verify: boolean;
   batch: { status: string; start_date: string | null; end_date: string | null };
-  verifications: Map<VerificationKind, VerificationState>;
+  placement: PlacementState | null;
 }
 
 export const TYPE_LABEL: Record<EligibilityType, string> = {
@@ -79,14 +76,4 @@ export const TYPE_LABEL: Record<EligibilityType, string> = {
   ASSESSMENT: 'assessment',
   PLACEMENT: 'placement',
   CUSTOM: 'custom',
-};
-
-export const KIND_LABEL: Record<VerificationKind, string> = {
-  COMMENCEMENT: 'Commencement',
-  MID_COURSE: 'Mid-course',
-  COMPLETION: 'Completion',
-  CERTIFICATION: 'Certification',
-  ASSESSMENT: 'Assessment',
-  PLACEMENT: 'Placement',
-  ATTENDANCE: 'Attendance',
 };

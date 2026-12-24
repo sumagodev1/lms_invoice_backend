@@ -3,7 +3,7 @@ import { database, json, one, rows, transaction, type Db } from '../../db/databa
 import { buildInvoiceContent, type InvoiceBatch, type InvoiceContent, type PoReference } from '../../domain/invoice';
 import { workflowOf } from '../../domain/invoicing';
 import { taxBreakup } from '../../domain/invoicing/calculation';
-import { neededKinds } from '../../domain/invoicing/workflow';
+import { needsPlacement } from '../../domain/invoicing/workflow';
 import { refreshBatch, type Terms } from '../../domain/milestones/engine';
 import type { MilestoneTerms } from '../../domain/milestones/types';
 import { lockBatchOf } from '../../domain/locks';
@@ -12,7 +12,7 @@ import type { By } from '../../http/api';
 import { AppError, ERROR_CODES } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
-import { audit } from '../../lib/audit';
+import { audit, CHANGES_ONLY } from '../../lib/audit';
 import { addDays, today } from '../../lib/dates';
 import { inr } from '../../lib/format';
 import { mailConfigured } from '../../lib/mailer';
@@ -85,8 +85,8 @@ const snapshotOf = (db: Db, id: string) =>
 
 /*
  * The references the tax invoice prints (OPEN_QUESTIONS Q-66): the Engagement Order (the batch's own, else its client's) and the
- * Batch-wise Order with its date (the client's order entered on the batch, else the PO issued here). With the setting
- * invoice_references_required, none of them may be empty when an invoice is issued: Generate invoice asks for them.
+ * Batch-wise Order with its date (the client's order entered on the batch, else the PO issued here). None of
+ * them may be empty when an invoice is issued: Generate invoice asks for them.
  */
 export async function invoiceReferences(db: Db, b: BatchRow) {
   const client = await one<{ engagement_order: string | null }>(
@@ -101,7 +101,6 @@ export async function invoiceReferences(db: Db, b: BatchRow) {
     client_po_number: b.client_po_number,
     client_po_date: b.client_po_date ?? null,
     purchase_order: po,
-    required: (await getSettings(db)).invoice_references_required,
   };
 }
 
@@ -417,23 +416,23 @@ export const invoicesService = {
       dbx,
     );
     const active = invoices.find((i) => i.status === 'ISSUED') ?? null;
-    const kinds = neededKinds(workflowOf(t.annexure).rules, m, (await getSettings(dbx)).invoice_needs_verification);
-    const approvals = await rows(
-      `SELECT v.id, v.kind, v.status, v.event_date, v.submitted_at, us.name AS submitted_by_name, v.decided_at, ud.name AS decided_by_name,
+    const placement = needsPlacement(workflowOf(t.annexure).rules, m);
+    const approvals = !placement ? [] : await rows(
+      `SELECT v.id, v.status, v.event_date, v.submitted_at, us.name AS submitted_by_name, v.decided_at, ud.name AS decided_by_name,
               v.decision_reason, p.placement_percentage::text
        FROM milestone_verifications v
        JOIN users us ON us.id = v.submitted_by
        LEFT JOIN users ud ON ud.id = v.decided_by
        LEFT JOIN placement_verifications p ON p.verification_id = v.id
-       WHERE v.batch_id = $1 AND v.kind = ANY($2::text[]) ORDER BY v.submitted_at DESC`,
-      [m.batch_id, kinds],
+       WHERE v.batch_id = $1 AND v.kind = 'PLACEMENT' ORDER BY v.submitted_at DESC`,
+      [m.batch_id],
       dbx,
     );
     return {
       milestone: {
         id: m.id, sequence: m.sequence, code: m.code, name: m.name, description: m.description, percentage: m.percentage,
         eligibility_type: m.eligibility_type, eligibility_condition: m.eligibility_condition, expected_date: m.expected_date, status: m.status,
-        can_generate: m.can_generate, blockers: m.blockers, not_eligible_reason: m.not_eligible_reason, required_verifications: kinds,
+        can_generate: m.can_generate, blockers: m.blockers, not_eligible_reason: m.not_eligible_reason, needs_placement: placement,
         placement_threshold: m.placement_threshold,
       },
       batch: { id: b.id, name: b.name, status: b.status, start_date: b.start_date, end_date: b.end_date, client_po_number: b.client_po_number },
@@ -537,7 +536,7 @@ export const invoicesService = {
         const settings = await getSettings(tx);
         /* Q-66: no invoice with an empty reference; an automatic one waits, and its notification says what is missing. */
         const po = await poReference(tx, b);
-        const missing = settings.invoice_references_required ? referencesMissing(b.engagement_order || buyer.engagement_order, po) : [];
+        const missing = referencesMissing(b.engagement_order || buyer.engagement_order, po);
         if (missing.length) throw AppError.validation(missing, 'The invoice needs its references before it is issued (Generate invoice asks for them)');
         const date = today();
         const dueDate = addDays(date, m.payment_terms_days ?? settings.payment_terms_days);
@@ -721,15 +720,16 @@ export const invoicesService = {
       'SELECT file_name, mime_type, size_bytes, storage_key, sha256 FROM documents WHERE id = $1',
       [inv.document_id],
     ))!;
-    return { ...d, stream: readFile(d.storage_key) };
+    return { ...d, invoice_number: inv.invoice_number, stream: readFile(d.storage_key) };
   },
 
   async history(id: string) {
     const inv = await getInvoice(id);
     const log = await rows(
       `SELECT id, action, entity, record_id, before, after, reason, user_name, created_at FROM audit_logs
-       WHERE (entity = 'invoice' AND record_id = $1)
-          OR (entity = 'payment' AND record_id IN (SELECT id::text FROM invoice_payments WHERE invoice_id = $1::uuid))
+       WHERE ((entity = 'invoice' AND record_id = $1)
+          OR (entity = 'payment' AND record_id IN (SELECT id::text FROM invoice_payments WHERE invoice_id = $1::uuid)))
+         AND ${CHANGES_ONLY}
        ORDER BY created_at DESC, id DESC LIMIT 500`,
       [id],
     );

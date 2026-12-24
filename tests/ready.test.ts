@@ -5,14 +5,13 @@ import type { EligibilityContext, MilestoneTerms } from '../src/domain/milestone
 import { jobOf, runJob } from '../src/jobs/jobs';
 import { setToday } from '../src/lib/dates';
 import { addressLines } from '../src/lib/format';
-import { approvedBatch, createTestContext, needVerifications, type TestContext } from './helpers/app';
+import { approvedBatch, createTestContext, type TestContext } from './helpers/app';
 
 /*
  * An invoice can be generated as soon as the Annexure's own condition is met (OPEN_QUESTIONS Q-63): nobody verifies it first.
  * And the logo of the company on it. All values are made up.
  */
 let t: TestContext;
-let companyId: string;
 const COMPANY = {
   name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune 411001', state: 'Maharashtra', state_code: '27', gstin: '27AAAAA0000A1Z5', pan: 'AAAAA0000A',
   bank_name: 'Test Bank', bank_account_name: 'Test Vendor Pvt Ltd', bank_account_number: '000000000000', bank_ifsc: 'TEST0000001', bank_branch: 'Test Branch',
@@ -23,9 +22,8 @@ const OTHER = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQ
 
 beforeAll(async () => {
   t = await createTestContext();
-  const co = await t.as('super').post('/company-profiles', COMPANY);
-  expect(co.status, JSON.stringify(co.body)).toBe(201);
-  companyId = co.body.data.id;
+  const co = await t.as('super').put('/company', COMPANY);
+  expect(co.status, JSON.stringify(co.body)).toBe(200);
   expect((await t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai 400001', state: 'Maharashtra', state_code: '27', gstin: '27BBBBB1111B1Z5' })).status).toBe(201);
 });
 afterAll(() => setToday('2026-12-18'));
@@ -47,8 +45,8 @@ describe('an invoice is ready when the condition of the Annexure is met', () => 
     expect((await t.as('super').post(`/batch-milestones/${(await at(batchId, 0)).id}/invoices`)).status).toBe(409);
     setToday('2027-01-01');
     await refresh();
-    expect(await at(batchId, 0)).toMatchObject({ status: 'DUE', can_generate: true, blockers: [], needed_verifications: [] });
-    expect((await t.as('super').get(`/batch-milestones/${(await at(batchId, 0)).id}/details`)).body.data.milestone.required_verifications).toEqual([]);
+    expect(await at(batchId, 0)).toMatchObject({ status: 'DUE', can_generate: true, blockers: [], needs_placement: false });
+    expect((await t.as('super').get(`/batch-milestones/${(await at(batchId, 0)).id}/details`)).body.data.milestone.needs_placement).toBe(false);
   });
 
   it('the student count is changed, the invoice generated on it, and its PDF downloaded at once', async () => {
@@ -65,28 +63,17 @@ describe('an invoice is ready when the condition of the Annexure is met', () => 
   it('the placement still needs its figures: they are the condition itself', async () => {
     setToday('2027-12-31');
     await refresh();
-    expect(await at(batchId, 1)).toMatchObject({ status: 'DUE', can_generate: true, needed_verifications: [] });
+    expect(await at(batchId, 1)).toMatchObject({ status: 'DUE', can_generate: true, needs_placement: false });
     const last = await at(batchId, 2);
-    expect(last).toMatchObject({ can_generate: false, needed_verifications: ['PLACEMENT'] });
+    expect(last).toMatchObject({ can_generate: false, needs_placement: true });
     expect(last.blockers).toContain('Placement verification has not been submitted');
     setToday('2027-01-01');
   });
 
-  it('can be made to wait for verifications again, at once and for batches already running', async () => {
-    const other = (await approvedBatch(t, 'ANNEXURE_1')).batchId;
-    expect(await at(other, 0)).toMatchObject({ can_generate: true });
-    expect((await t.as('user').patch('/settings', { invoice_needs_verification: true })).status).toBe(403);
-    await needVerifications(t);
-    expect(await at(other, 0)).toMatchObject({ can_generate: false, blockers: ['Commencement verification has not been submitted'], needed_verifications: ['COMMENCEMENT'] });
-    await needVerifications(t, false);
-    expect(await at(other, 0)).toMatchObject({ can_generate: true, blockers: [] });
-  });
-
   it('asks for a document only where there is a verification to put it on', () => {
     const m = { eligibility_type: 'COMMENCEMENT', required_verifications: [], required_documents: [{ code: 'X', label: 'Attendance sheet' }], requires_approval: true, placement_threshold: null } as unknown as MilestoneTerms;
-    const ctx: EligibilityContext = { today: '2027-01-05', verify: false, batch: { status: 'APPROVED', start_date: '2027-01-01', end_date: '2027-03-31' }, verifications: new Map() };
+    const ctx: EligibilityContext = { today: '2027-01-05', batch: { status: 'APPROVED', start_date: '2027-01-01', end_date: '2027-03-31' }, placement: null };
     expect(annexure1().conditionBlockers(m, ctx)).toEqual([]);
-    expect(annexure1().conditionBlockers(m, { ...ctx, verify: true })).toEqual(['Commencement verification has not been submitted', 'Document missing: Attendance sheet']);
     const placement = { ...m, eligibility_type: 'PLACEMENT', placement_threshold: '75.00', required_documents: [{ code: 'E', label: 'Placement evidence' }] } as unknown as MilestoneTerms;
     expect(annexure1().conditionBlockers(placement, ctx)).toEqual(['Placement verification has not been submitted', 'Document missing: Placement evidence']);
   });
@@ -102,9 +89,9 @@ describe('the logo on the invoice', () => {
 
   it('is the one of the day it was issued', async () => {
     const without = await generate();
-    expect((await t.as('super').post(`/company-profiles/${companyId}/logo`).attach('file', PNG, 'logo.png')).status).toBe(200);
+    expect((await t.as('super').post('/company/logo').attach('file', PNG, 'logo.png')).status).toBe(200);
     const first = await generate();
-    expect((await t.as('super').post(`/company-profiles/${companyId}/logo`).attach('file', OTHER, 'logo.png')).status).toBe(200);
+    expect((await t.as('super').post('/company/logo').attach('file', OTHER, 'logo.png')).status).toBe(200);
     const second = await generate();
 
     expect((await t.as('user').get(`/invoices/${without}/logo`)).status).toBe(404);

@@ -73,7 +73,7 @@ async function reset(db: Awaited<ReturnType<typeof connect>>, args: string[]) {
     console.log(r.applied
       ? 'Sign in as a Super Admin and enter again what is needed: the company and its logo, clients, centres, programs and courses, the Annexures and their mail addresses, the IPP connection, the users.'
       : 'Also removed: every other user, the IPP connection, PO templates, the company and its logo, and any change made to the roles, Annexures and settings.');
-  } else console.log(`Kept: ${[...KEPT, ...(masters ? [] : ['programs, courses, centres, course fees, clients and company profiles'])].join('; ')}.`);
+  } else console.log(`Kept: ${[...KEPT, ...(masters ? [] : ['programs, courses, centres, course fees, clients and the company'])].join('; ')}.`);
   if (!masters && automatic.length)
     console.log(`Note: started batches come back at the next synchronization, and their course fees are kept. ${automatic.join(', ')} issue(s) invoices by themselves: switch that off first, or invoices that are due are issued and mailed again within minutes.`);
   if (!r.applied) console.log(`To remove it, run again with: --yes ${name}${all ? ' --all' : masters ? ' --masters' : ''}`);

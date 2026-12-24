@@ -3,16 +3,16 @@ import { describeWith, milestoneLine, structureProblems, typeBlockers, type Anne
 
 /*
  * The invoice-generation service of every Annexure a user adds (OPEN_QUESTIONS Q-46): it knows no milestones of its own and
- * works by what is configured alone. A new Annexure starts with every milestone type, each with the verifications it has in
- * Annexure 1 or 2; a type without any is due on its date alone.
+ * works by what is configured alone. A new Annexure starts with every milestone type; each is due on its date alone, except a
+ * placement one.
  */
 export const STANDARD_RULES: AnnexureRules = {
   milestone_types: {
-    COMMENCEMENT: ['COMMENCEMENT'],
-    MID_COURSE: ['MID_COURSE'],
-    COMPLETION: ['COMPLETION'],
-    COMPLETION_CERTIFICATION: ['COMPLETION', 'CERTIFICATION'],
-    ASSESSMENT: ['ASSESSMENT'],
+    COMMENCEMENT: [],
+    MID_COURSE: [],
+    COMPLETION: [],
+    COMPLETION_CERTIFICATION: [],
+    ASSESSMENT: [],
     PLACEMENT: ['PLACEMENT'],
     CUSTOM: [],
   },

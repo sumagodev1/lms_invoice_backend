@@ -46,7 +46,7 @@ files, and a reverse proxy that adds HTTPS.
 4. `npm run admin:create:prod`: the first Super Admin (an existing user is never changed). Then remove `ADMIN_PASSWORD` from `.env`.
 5. `npm start` under a process manager that restarts it. It refuses to start while migrations are pending.
    Health check: `GET /api/v1/health` (the process only; it does not query the database).
-6. On screen or through the API, before the first PO or invoice: company profile, client, course rates, PO template, number formats,
+6. On screen or through the API, before the first PO or invoice: company, client, course rates, PO template, number formats,
    users. Nothing is pre-filled with sample data.
 7. For automatic invoices: the `SMTP_…` settings in `.env` (without them mails wait), then the switch and the mail IDs on the page of
    each Annexure. For courses started in IPP: a connection under Batch API, "Fill in the IPP settings".
@@ -55,7 +55,7 @@ files, and a reverse proxy that adds HTTPS.
 never edited (its checksum is verified). To go back after a migration has run, restore the backup.
 
 **Removing test data (a test system only):** `npm run data:reset:prod` counts what would go and changes nothing. It removes
-batches, purchase orders, invoices, payments, verifications, mails, notifications, their stored files, the document counters (the
+batches, purchase orders, invoices, payments, placement verifications, mails, notifications, their stored files, the document counters (the
 next invoice is 0001 again) and the audit log, and keeps users, roles, settings, Annexures, PO templates, API connections,
 programs, courses, centres, fees, clients and the company. `-- --masters` also removes programs, courses, centres, fees, clients
 and the company. `-- --all` removes everything but the Super Admin users: the other users, the IPP connection, PO templates, the
@@ -72,4 +72,4 @@ at a time. Rate limits are counted per process.
 
 **Scheduled jobs:** milestone status and reminders every 60 minutes, API sync when a configuration is due (it can also start the
 batches another system has started), and every minute the automatic invoices and their mail. Invoices are issued only for an Annexure
-whose switch is on; it is off at first. All can run again at any time: an invoice is never issued twice. Runs are listed at `GET /jobs/runs`. `job_runs` gains about 1,500 rows a day; old rows may be deleted.
+whose switch is on; it is off at first. All can run again at any time: an invoice is never issued twice. Each run is a row of `job_runs`, which gains about 1,500 rows a day; old rows may be deleted.

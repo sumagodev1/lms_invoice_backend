@@ -4,16 +4,15 @@ import { describeWith, milestoneLine, structureProblems, typeBlockers, type Anne
 /*
  * Annexure 1 invoice-generation service (PRD §6.2, §7.3): training commencement → course completion & certification →
  * job / placement. Its rules are its own configuration (Annexure types); these are the defaults it starts with:
- * - Commencement first, with the commencement verification; training must actually have commenced.
- * - Completion & certification: BOTH the completion and the certification verifications.
+ * - Commencement first, then completion & certification: each on its day (for a batch of IPP, once it has started or ended there).
  * - Placement last: the approved placement % must reach this Annexure's own threshold (75% by default, from the Annexure-I
  *   bid); until then the final milestone stays disabled.
  * Percentages, names, dates, thresholds and documents come from the Annexure 1 milestone configuration, never from this file.
  */
 export const ANNEXURE_1_RULES: AnnexureRules = {
   milestone_types: {
-    COMMENCEMENT: ['COMMENCEMENT'],
-    COMPLETION_CERTIFICATION: ['COMPLETION', 'CERTIFICATION'],
+    COMMENCEMENT: [],
+    COMPLETION_CERTIFICATION: [],
     PLACEMENT: ['PLACEMENT'],
     CUSTOM: [],
   },

@@ -23,7 +23,7 @@ beforeAll(async () => {
     if (r.status >= 300) throw new Error(JSON.stringify(r.body));
     return r.body as { data: { id: string } };
   };
-  await must(t.as('super').post('/company-profiles', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
+  await must(t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
   await must(t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' }));
 });
 afterAll(() => setToday('2026-12-18'));
@@ -45,6 +45,7 @@ describe('every endpoint is protected by the server (BR-24, PRD §3)', () => {
         "GET /permissions",
         "GET /settings",
         "POST /auth/change-password",
+        "POST /auth/logout",
         "POST /notifications/read",
       ]
     `);
@@ -150,7 +151,7 @@ describe('a batch is locked before anything that belongs to it', () => {
       setToday('2027-02-16');
       const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
       const [m1, m2, m3] = (await milestonesOf(t, batchId)) as unknown as [{ id: string }, { id: string }, { id: string }];
-      const v = await run('submit verification', () => t.as('user').post(`/batches/${batchId}/verifications`, { kind: 'COMMENCEMENT', event_date: '2027-01-02' }));
+      const v = await run('submit verification', () => t.as('user').post(`/batches/${batchId}/verifications`, { event_date: '2027-02-16', placement: { successful_candidates: 20, employed: 18, self_employed: 0, in_both: 0 } }));
       await run('approve verification', () => t.as('admin').post(`/verifications/${v.id}/approve`, {}));
       await run('change quantity', () => t.as('user').patch(`/batch-milestones/${m1.id}/invoice-quantity`, { quantity: 28, reason: 'Two dropped out' }));
       const inv = await run('generate invoice', () => t.as('user').post(`/batch-milestones/${m1.id}/invoices`));
@@ -189,8 +190,6 @@ describe('numbers and duplicates (PRD §16)', () => {
       const milestones: string[] = [];
       for (let i = 0; i < 4; i++) {
         const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
-        const v = await t.as('user').post(`/batches/${batchId}/verifications`, { kind: 'COMMENCEMENT', event_date: '2027-01-02' });
-        await t.as('admin').post(`/verifications/${v.body.data.id}/approve`, {});
         milestones.push((await milestonesOf(t, batchId))[0]!.id);
       }
       const same = await Promise.all(Array.from({ length: 5 }, () => t.as('user').post(`/batch-milestones/${milestones[0]}/invoices`)));

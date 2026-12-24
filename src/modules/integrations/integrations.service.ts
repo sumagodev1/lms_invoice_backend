@@ -165,11 +165,11 @@ export const integrationsService = {
       const first = records.slice(0, 500).reduce<unknown>((best, r) => (best === undefined || filled(r) > filled(best) ? r : best), undefined);
       const preview = first === undefined ? null : Object.fromEntries(read(first));
       await one("UPDATE api_configurations SET last_status = 'OK', last_checked_at = now(), last_error = NULL WHERE id = $1 RETURNING id", [id]);
-      return { ok: true, http_status: httpStatus, records_found: records.length, field_paths: first === undefined ? [] : fieldPaths(first), mapped_preview: preview, recognised: !!recognised };
+      return { name: c.name, ok: true, http_status: httpStatus, records_found: records.length, field_paths: first === undefined ? [] : fieldPaths(first), mapped_preview: preview, recognised: !!recognised };
     } catch (err) {
       const message = err instanceof ApiCallError ? err.message : 'The API call failed';
       await one("UPDATE api_configurations SET last_status = 'FAILED', last_checked_at = now(), last_error = $2 WHERE id = $1 RETURNING id", [id, message]);
-      return { ok: false, http_status: err instanceof ApiCallError ? (err.httpStatus ?? null) : null, error: message };
+      return { name: c.name, ok: false, http_status: err instanceof ApiCallError ? (err.httpStatus ?? null) : null, error: message };
     }
   },
 

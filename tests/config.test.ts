@@ -52,6 +52,18 @@ describe('milestone configuration rules', () => {
     expect(old?.effective_to).toBe('2027-03-31');
   });
 
+  it('a draft saved without its notes or bid reference, which the forms do not ask for, keeps them', async () => {
+    const a1 = await annexureId(t.db, 'ANNEXURE_1');
+    const set = await t.as('super').post('/milestone-configs', { annexure_type_id: a1, name: 'Noted', effective_from: '2031-04-01', notes: 'Of the first tender', items: items([60, 40]) });
+    const terms = await t.as('super').put(`/milestone-configs/${set.body.data.id}`, { name: 'Noted', effective_from: '2031-04-02', items: items([50, 50]) });
+    expect(terms.body.data).toMatchObject({ effective_from: '2031-04-02', notes: 'Of the first tender' });
+    const { courseId } = await makeCourse(t);
+    const fee = { fee_per_student: '100.00', fee_includes_gst: false, gst_rate: '18', effective_from: '2031-04-01' };
+    const draft = await t.as('super').post('/financial-configs', { ...fee, course_id: courseId, annexure_type_id: a1, bid_reference: 'BID/TEST/9', notes: 'As quoted' });
+    const saved = await t.as('super').put(`/financial-configs/${draft.body.data.id}`, { ...fee, fee_per_student: '110.00' });
+    expect(saved.body.data).toMatchObject({ fee_per_student: '110.00', bid_reference: 'BID/TEST/9', notes: 'As quoted' });
+  });
+
   it('an active configuration cannot be edited', async () => {
     const list = await t.as('super').get('/milestone-configs?status=ACTIVE');
     const r = await t.as('super').put(`/milestone-configs/${list.body.data[0].id}`, { name: 'x y', effective_from: '2026-11-13', items: items([100]) });

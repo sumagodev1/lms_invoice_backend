@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { one, transaction } from '../../db/database';
-import { Api, by } from '../../http/api';
+import { database, one, transaction } from '../../db/database';
+import { Api, by, record } from '../../http/api';
 import { loadUser, userOf, type User } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { ok } from '../../http/respond';
@@ -43,9 +43,15 @@ authApi.post(
       [body.email],
     );
     const good = await checkPassword(body.password, row?.password_hash ?? DUMMY_HASH);
-    if (!row || !good) throw AppError.unauthorized(WRONG);
+    const refuse = async (reason: string, answer: string) => {
+      await audit(database(), null, {
+        action: 'auth.sign_in_failed', entity: 'user', recordId: row?.id, after: { email: body.email }, reason, name: 'Not signed in', requestId: res.locals.requestId as string,
+      });
+      return AppError.unauthorized(answer);
+    };
+    if (!row || !good) throw await refuse('Wrong email or password', WRONG);
     const user = row.is_active ? await loadUser(row.id) : null;
-    if (!user) throw AppError.unauthorized('This account is switched off. Ask the Super Admin.');
+    if (!user) throw await refuse('The account is switched off', 'This account is switched off. Ask the Super Admin.');
     await transaction(async (tx) => {
       await tx.query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id]);
       await audit(tx, { id: user.id, name: user.name, requestId: res.locals.requestId as string }, {
@@ -59,6 +65,11 @@ authApi.post(
     ok(res, { token: session.token, expires_at: session.expiresAt, user: profile(rest) }, 'Signed in');
   },
 );
+
+authApi.post('/auth/logout', { auth: 'user', summary: 'Records that the user signed out; the panel then forgets the token' }, async (c) => {
+  await record(c, { action: 'auth.logout', entity: 'user', recordId: userOf(c.res).id });
+  ok(c.res, null, 'Signed out');
+});
 
 authApi.get('/auth/me', { auth: 'user', summary: 'The signed-in user, role and permissions', returns: 'Profile' }, ({ res }) =>
   ok(res, profile(userOf(res))),

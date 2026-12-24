@@ -64,12 +64,13 @@ async function lockInvoice(db: Db, invoiceId: string) {
   return { ...inv, received, outstanding: money(dec(inv.total).minus(received)) };
 }
 
+/* The transaction number of each payment and reversal (OPEN_QUESTIONS Q-33). */
+const NUMBER_FORMAT = 'SARTHI/PAY/{FY}/{SEQ:5}';
 const takenNumber = (db: Db) => async (n: string) => !!(await one('SELECT 1 FROM invoice_payments WHERE transaction_number = $1', [n], db));
 
 async function insertEntry(
   db: Db,
   who: By,
-  settings: Settings,
   e: {
     invoiceId: string;
     type: 'PAYMENT' | 'REVERSAL';
@@ -85,7 +86,7 @@ async function insertEntry(
   },
 ) {
   const id = randomUUID();
-  const number = await nextNumber(db, 'PAYMENT', settings.payment_number_format, today(), takenNumber(db));
+  const number = await nextNumber(db, 'PAYMENT', NUMBER_FORMAT, today(), takenNumber(db));
   const after = e.type === 'PAYMENT' ? dec(e.outstanding).minus(e.amount) : dec(e.outstanding).plus(e.amount);
   await db.query(
     `INSERT INTO invoice_payments (id, transaction_number, invoice_id, entry_type, reverses_payment_id, replaces_payment_id, amount, payment_date,
@@ -107,7 +108,7 @@ async function recordPayment(db: Db, who: By, settings: Settings, invoiceId: str
   if (!settings.payment_modes.includes(input.payment_mode))
     errors.push({ field: 'body.payment_mode', message: `Choose one of the payment modes: ${settings.payment_modes.join(', ')}` });
   if (input.payment_date > today()) errors.push({ field: 'body.payment_date', message: 'The payment date cannot be in the future' });
-  if (!settings.payment_allow_overpayment && dec(input.amount).gt(inv.outstanding))
+  if (dec(input.amount).gt(inv.outstanding))
     errors.push({
       field: 'body.amount',
       message: dec(inv.outstanding).lte(0)
@@ -115,7 +116,7 @@ async function recordPayment(db: Db, who: By, settings: Settings, invoiceId: str
         : `The amount is more than the ₹${inr(inv.outstanding)} outstanding on invoice ${inv.invoice_number}`,
     });
   if (errors.length) throw AppError.validation(errors);
-  const e = await insertEntry(db, who, settings, {
+  const e = await insertEntry(db, who, {
     invoiceId,
     type: 'PAYMENT',
     amount: input.amount,
@@ -141,7 +142,7 @@ async function recordPayment(db: Db, who: By, settings: Settings, invoiceId: str
   return { ...e, batchId: inv.batch_id };
 }
 
-async function reversePayment(db: Db, who: By, settings: Settings, paymentId: string, reason: string) {
+async function reversePayment(db: Db, who: By, paymentId: string, reason: string) {
   const p = await one<{ invoice_id: string; entry_type: string; amount: string; transaction_number: string }>(
     'SELECT invoice_id, entry_type, amount::text, transaction_number FROM invoice_payments WHERE id = $1',
     [paymentId],
@@ -152,7 +153,7 @@ async function reversePayment(db: Db, who: By, settings: Settings, paymentId: st
   if (p.entry_type !== 'PAYMENT') throw AppError.state('A reversal cannot be reversed. Record the payment again instead.');
   const done = await one<{ transaction_number: string }>('SELECT transaction_number FROM invoice_payments WHERE reverses_payment_id = $1', [paymentId], db);
   if (done) throw AppError.state(`Payment ${p.transaction_number} has already been reversed (${done.transaction_number}).`);
-  const e = await insertEntry(db, who, settings, { invoiceId: p.invoice_id, type: 'REVERSAL', amount: p.amount, date: today(), outstanding: inv.outstanding, reason, reverses: paymentId });
+  const e = await insertEntry(db, who, { invoiceId: p.invoice_id, type: 'REVERSAL', amount: p.amount, date: today(), outstanding: inv.outstanding, reason, reverses: paymentId });
   await audit(db, who, {
     action: 'payment.reverse',
     entity: 'payment',
@@ -195,8 +196,7 @@ export const paymentsService = {
   async reverse(who: By, paymentId: string, reason: string) {
     try {
       return await transaction(async (tx) => {
-        const settings = await getSettings(tx);
-        const e = await reversePayment(tx, who, settings, paymentId, reason);
+        const e = await reversePayment(tx, who, paymentId, reason);
         await refreshBatch(tx, e.batchId);
         return getPayment(paymentId, tx);
       });
@@ -210,7 +210,7 @@ export const paymentsService = {
     try {
       return await transaction(async (tx) => {
         const settings = await getSettings(tx);
-        const r = await reversePayment(tx, who, settings, paymentId, reason);
+        const r = await reversePayment(tx, who, paymentId, reason);
         const e = await recordPayment(tx, who, settings, r.invoiceId, input, { id: paymentId, reason });
         await refreshBatch(tx, e.batchId);
         return { replaced: await getPayment(paymentId, tx), payment: await getPayment(e.id, tx) };
@@ -306,8 +306,8 @@ export const paymentsService = {
   },
 
   async download(documentId: string) {
-    const d = await one<{ file_name: string; mime_type: string; storage_key: string; size_bytes: number }>(
-      "SELECT file_name, mime_type, storage_key, size_bytes FROM documents WHERE id = $1 AND owner_type = 'PAYMENT' AND deleted_at IS NULL",
+    const d = await one<{ owner_id: string; file_name: string; mime_type: string; storage_key: string; size_bytes: number }>(
+      "SELECT owner_id, file_name, mime_type, storage_key, size_bytes FROM documents WHERE id = $1 AND owner_type = 'PAYMENT' AND deleted_at IS NULL",
       [documentId],
     );
     if (!d) throw AppError.notFound('Document not found');

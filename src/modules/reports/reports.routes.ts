@@ -1,6 +1,6 @@
 import type { Response } from 'express';
 import { z } from 'zod';
-import { Api } from '../../http/api';
+import { Api, record } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { ok } from '../../http/respond';
@@ -67,6 +67,7 @@ reportsApi.get(
     mayView(c);
     const { format, ...q } = c.query;
     const f = await reportsService.export(c.params.key, q, format);
+    await record(c, { action: 'report.export', entity: 'report', recordId: c.params.key, after: { ...q, file_name: f.file_name } });
     c.res.setHeader('Content-Type', f.mime_type);
     c.res.setHeader('Content-Length', String(f.bytes.length));
     c.res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(f.file_name)}`);

@@ -9,7 +9,6 @@ import { audit, changes } from '../../lib/audit';
 import { today } from '../../lib/dates';
 import { readBytes, removeFile, saveFile, sniff } from '../../lib/storage';
 import { renderPurchaseOrder } from '../../pdf/purchase-order';
-import { getSettings } from '../settings/settings';
 import { poInputs } from './po-inputs';
 
 /*
@@ -473,7 +472,6 @@ export const poTemplatesService = {
         terms: i.terms,
         snapshotRevision: i.revision,
         milestones: i.milestones,
-        basis: (await getSettings(db)).po_quantity_basis,
       });
     } else {
       const s = sampleInputs();
@@ -485,7 +483,6 @@ export const poTemplatesService = {
         terms: s.terms,
         snapshotRevision: s.revision,
         milestones: s.milestones,
-        basis: 'ORIGINAL',
       });
     }
     return renderPurchaseOrder(content, { logo: await logoOf(db, v.logo_document_id), preview: true });

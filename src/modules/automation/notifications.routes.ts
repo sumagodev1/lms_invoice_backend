@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Api } from '../../http/api';
+import { Api, record } from '../../http/api';
 import { userOf } from '../../http/auth';
 import { ok } from '../../http/respond';
 import { paging, uuid } from '../../http/schemas';
@@ -28,5 +28,9 @@ notificationsApi.get('/notifications/unread', { auth: 'user', summary: 'How many
 notificationsApi.post(
   '/notifications/read',
   { auth: 'user', summary: 'Marks notifications as read by the signed-in user: those given, or all', body: z.object({ ids: z.array(uuid).min(1).max(200).optional() }).strict() },
-  async (c) => ok(c.res, await notificationsService.read(userOf(c.res), c.body.ids), 'Marked as read'),
+  async (c) => {
+    const r = await notificationsService.read(userOf(c.res), c.body.ids);
+    await record(c, { action: 'notification.read', entity: 'notification', recordId: c.body.ids?.length === 1 ? c.body.ids[0] : null, after: { marked: r.marked } });
+    ok(c.res, r, 'Marked as read');
+  },
 );

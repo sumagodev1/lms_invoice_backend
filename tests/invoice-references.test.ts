@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setToday } from '../src/lib/dates';
 import { issueAutomaticInvoices } from '../src/modules/automation/automation';
-import { approvedBatch, createTestContext, type TestContext } from './helpers/app';
+import { approvedBatch, createTestContext, NO_REFERENCES, type TestContext } from './helpers/app';
 
 /*
  * Generate invoice checks the invoice before it is issued (OPEN_QUESTIONS Q-66): the references it prints may not be empty, and
@@ -17,9 +17,7 @@ const CLIENT = { name: 'Test Client', billing_address: '2 Test Street, Mumbai 40
 
 beforeAll(async () => {
   t = await createTestContext();
-  /* The default, which the other test files switch off. */
-  expect((await t.as('super').patch('/settings', { invoice_references_required: true })).status).toBe(200);
-  expect((await t.as('super').post('/company-profiles', COMPANY)).status).toBe(201);
+  expect((await t.as('super').put('/company', COMPANY)).status).toBe(200);
   const c = await t.as('super').post('/clients', CLIENT);
   expect(c.status, JSON.stringify(c.body)).toBe(201);
   clientId = c.body.data.id;
@@ -34,10 +32,10 @@ const fields = (body: { error?: { details?: { field: string }[] } }) => (body.er
 
 describe('the references of an invoice before it is issued', () => {
   it('are asked for when empty: nothing is issued without them', async () => {
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { client_id: clientId });
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId });
     const m = await firstMilestone(batchId);
     const details = (await t.as('super').get(`/batch-milestones/${m}/details`)).body.data;
-    expect(details.references).toEqual({ engagement_order: null, client_engagement_order: null, client_po_number: null, client_po_date: null, purchase_order: null, required: true });
+    expect(details.references).toEqual({ engagement_order: null, client_engagement_order: null, client_po_number: null, client_po_date: null, purchase_order: null });
     const r = await t.as('user').post(`/batch-milestones/${m}/invoices`, {});
     expect(r.status).toBe(422);
     expect(fields(r.body).sort()).toEqual(['body.client_po_date', 'body.client_po_number', 'body.engagement_order']);
@@ -46,7 +44,7 @@ describe('the references of an invoice before it is issued', () => {
   });
 
   it('are taken with Generate invoice, saved on the batch with the invoice, and printed; never without the invoice', async () => {
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { client_id: clientId });
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId });
     const m = await firstMilestone(batchId);
     const given = { client_po_number: 'TEST/PO/7', client_po_date: '2026-12-05', engagement_order: 'TEST/WO/07 dated 01/12/2026' };
     /* Refused for another reason: what was entered is not kept either. */
@@ -63,7 +61,7 @@ describe('the references of an invoice before it is issued', () => {
 
   it('can be changed with the student count, each with a reason, and the amount follows', async () => {
     expect((await t.as('super').put(`/clients/${clientId}`, { ...CLIENT, engagement_order: 'TEST/WO/01 dated 01/12/2026' })).status).toBe(200);
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { client_id: clientId, client_po_number: 'TEST/PO/8', client_po_date: '2026-12-06' });
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId, client_po_number: 'TEST/PO/8', client_po_date: '2026-12-06' });
     const m = await firstMilestone(batchId);
     /* The engagement order of the client counts: only what replaces another, and a new count, need a reason. */
     expect((await t.as('super').get(`/batch-milestones/${m}/details`)).body.data.references).toMatchObject({ engagement_order: null, client_engagement_order: 'TEST/WO/01 dated 01/12/2026', client_po_number: 'TEST/PO/8' });
@@ -85,7 +83,7 @@ describe('the references of an invoice before it is issued', () => {
   });
 
   it('stop an automatic invoice, whose notification says what is missing', async () => {
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { client_id: clientId });
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId });
     await t.db.query("UPDATE annexure_types SET auto_invoice = true WHERE code = 'ANNEXURE_1'");
     try {
       /* This one and the batch of the first test, which still has none. */
@@ -99,13 +97,5 @@ describe('the references of an invoice before it is issued', () => {
     } finally {
       await t.db.query("UPDATE annexure_types SET auto_invoice = false WHERE code = 'ANNEXURE_1'");
     }
-  });
-
-  it('may be printed empty where the setting says so', async () => {
-    expect((await t.as('super').patch('/settings', { invoice_references_required: false })).status).toBe(200);
-    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { client_id: clientId });
-    const r = await t.as('user').post(`/batch-milestones/${await firstMilestone(batchId)}/invoices`, {});
-    expect(r.status, JSON.stringify(r.body)).toBe(201);
-    expect(r.body.data.content.po).toBeNull();
   });
 });

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Api, by } from '../../http/api';
+import { Api, by, record } from '../../http/api';
 import { created, ok } from '../../http/respond';
 import { flag, idParams, text } from '../../http/schemas';
 import { MAPPABLE } from './fields';
@@ -96,6 +96,7 @@ integrationsApi.post(
   },
   async (c) => {
     const r = await integrationsService.test(by(c), c.params.id);
+    await record(c, { action: 'api_config.test', entity: 'api_configuration', recordId: c.params.id, after: { name: r.name, answered: r.ok, records_found: r.records_found, error: r.error } });
     ok(c.res, r, r.ok ? 'The API answered' : 'The API call failed');
   },
 );

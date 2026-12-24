@@ -34,10 +34,13 @@ const ROLE_SELECT = `SELECT r.id, r.name, r.description, r.is_super, r.is_active
     r.created_at, r.updated_at
   FROM roles r WHERE r.deleted_at IS NULL`;
 
+/* Without the permissions that no longer exist: a role saved before may still have them. */
+const known = (r: RoleRow): RoleRow => ({ ...r, permissions: r.permissions.filter(isPermission) });
+
 async function getRole(id: string, db?: Db): Promise<RoleRow> {
   const r = await one<RoleRow>(`${ROLE_SELECT} AND r.id = $1`, [id], db);
   if (!r) throw AppError.notFound('Role not found');
-  return r;
+  return known(r);
 }
 
 const assertGrantable = (actor: User, perms: string[]) => {
@@ -65,7 +68,7 @@ const uniqueRole = <T>(work: () => Promise<T>) =>
   });
 
 export const rolesService = {
-  list: () => rows<RoleRow>(`${ROLE_SELECT} ORDER BY r.is_super DESC, lower(r.name)`),
+  list: async () => (await rows<RoleRow>(`${ROLE_SELECT} ORDER BY r.is_super DESC, lower(r.name)`)).map(known),
   get: (id: string) => getRole(id),
 
   create(who: By, actor: User, body: { name: string; description?: string | null; permissions: string[]; is_active?: boolean }) {
@@ -139,17 +142,12 @@ interface UserRow {
   role_is_super: boolean;
   is_active: boolean;
   last_login_at: Date | null;
-  grants: string[];
-  denials: string[];
   created_at: Date;
   updated_at: Date;
 }
 
 const USER_SELECT = `SELECT u.id, u.name, u.email, u.role_id, r.name AS role_name, r.is_super AS role_is_super, u.is_active,
-    u.last_login_at,
-    coalesce((SELECT json_agg(o.permission ORDER BY o.permission) FROM user_permissions o WHERE o.user_id = u.id AND o.allowed), '[]') AS grants,
-    coalesce((SELECT json_agg(o.permission ORDER BY o.permission) FROM user_permissions o WHERE o.user_id = u.id AND NOT o.allowed), '[]') AS denials,
-    u.created_at, u.updated_at
+    u.last_login_at, u.created_at, u.updated_at
   FROM users u JOIN roles r ON r.id = u.role_id WHERE u.deleted_at IS NULL`;
 
 async function getUser(id: string, db?: Db): Promise<UserRow> {
@@ -264,30 +262,6 @@ export const usersService = {
         return after;
       }),
     );
-  },
-
-  setPermissions(who: By, actor: User, id: string, body: { grants: string[]; denials: string[] }) {
-    return transaction(async (tx) => {
-      await tx.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [id]);
-      const before = await getUser(id, tx);
-      if (id === actor.id) throw AppError.forbidden('You cannot change your own permissions.');
-      if (before.role_is_super && !actor.isSuper) throw AppError.forbidden('Only a Super Admin can change a Super Admin user.');
-      const both = body.grants.filter((p) => body.denials.includes(p));
-      if (both.length) throw AppError.validation([{ field: 'body', message: `Both granted and denied: ${both.join(', ')}` }]);
-      assertGrantable(actor, [...body.grants, ...body.denials]);
-      await tx.query('DELETE FROM user_permissions WHERE user_id = $1', [id]);
-      for (const p of new Set(body.grants)) await tx.query('INSERT INTO user_permissions (user_id, permission, allowed) VALUES ($1, $2, true)', [id, p]);
-      for (const p of new Set(body.denials)) await tx.query('INSERT INTO user_permissions (user_id, permission, allowed) VALUES ($1, $2, false)', [id, p]);
-      const after = await getUser(id, tx);
-      await audit(tx, who, {
-        action: 'user.permissions',
-        entity: 'user',
-        recordId: id,
-        before: { grants: before.grants, denials: before.denials },
-        after: { grants: after.grants, denials: after.denials },
-      });
-      return after;
-    });
   },
 
   remove(who: By, actor: User, id: string) {
