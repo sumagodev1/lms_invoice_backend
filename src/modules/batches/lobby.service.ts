@@ -41,6 +41,8 @@ interface LobbyRow extends WaitingBatch {
     by: string | null;
     annexure_name: string;
     fee_per_student: string;
+    /* The fee is of this batch alone, not of its course. */
+    own_fee: boolean;
     fee_includes_gst: boolean;
     pricing_method: string;
     billing_units: string | null;
@@ -63,7 +65,7 @@ const FROM = `FROM batches b LEFT JOIN programs p ON p.id = b.program_id LEFT JO
   LEFT JOIN users su ON su.id = s.created_by LEFT JOIN users cu ON cu.id = b.configured_by`;
 /* by: the system starts a batch once a person has configured it (Q-65), so its first terms have no user: that person is named. */
 const TERMS = `CASE WHEN s.revision IS NOT NULL THEN json_build_object('revision', s.revision, 'at', s.created_at, 'by', coalesce(su.name, cu.name), 'annexure_name', t.name,
-    'fee_per_student', s.terms#>>'{financial,fee_per_student}', 'fee_includes_gst', s.terms#>'{financial,fee_includes_gst}', 'pricing_method', s.terms#>>'{financial,pricing_method}',
+    'own_fee', coalesce((s.terms#>>'{financial,own_fee}')::boolean, false), 'fee_per_student', s.terms#>>'{financial,fee_per_student}', 'fee_includes_gst', s.terms#>'{financial,fee_includes_gst}', 'pricing_method', s.terms#>>'{financial,pricing_method}',
     'billing_units', s.terms#>>'{financial,billing_units}', 'tax_treatment', s.terms#>>'{financial,tax_treatment}', 'gst_rate', s.terms#>>'{financial,gst_rate}',
     'milestones', (SELECT coalesce(json_agg(json_build_object('code', m.code, 'percentage', m.percentage::text, 'status', m.status,
         'invoiced', EXISTS (SELECT 1 FROM invoices i WHERE i.milestone_id = m.id AND i.status = 'ISSUED')) ORDER BY m.sequence), '[]') FROM batch_milestones m WHERE m.batch_id = b.id)) END`;
