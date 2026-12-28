@@ -190,7 +190,7 @@ batchesApi.post(
     auth: 'user',
     can: 'financial_config.activate',
     summary:
-      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (only while no invoice is issued), or to another fee, which is then the fee of the course from the start date of the batch (needs financial_config.configure). Milestones with an invoice keep their terms',
+      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (only while no invoice is issued), or to another fee, of this batch alone (needs financial_config.configure); course_fee = back to the fee of its course. Without either, a batch with a fee of its own keeps it under the same Annexure. Milestones with an invoice keep their terms',
     params: idParams,
     notFound: 'Batch not found',
     body: z
@@ -207,15 +207,15 @@ batchesApi.post(
           })
           .strict()
           .optional(),
+        course_fee: flag('course_fee').optional(),
       })
-      .strict(),
+      .strict()
+      .refine((v) => !(v.fee && v.course_fee), { path: ['course_fee'], message: 'Give a fee for this batch or take the fee of the course, not both' }),
   },
   async (c) => {
     if (c.body.fee && !can(userOf(c.res), 'financial_config.configure')) throw AppError.forbidden();
     const b = await batchesService.revise(by(c), c.params.id, c.body);
-    /* A new fee of the course may be what other batches waited for. */
-    const more = c.body.fee ? await followUp(by(c)) : '';
-    ok(c.res, b, `Configuration of the batch changed.${more}`);
+    ok(c.res, b, 'Configuration of the batch changed.');
   },
 );
 

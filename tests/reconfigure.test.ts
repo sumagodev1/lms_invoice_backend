@@ -119,7 +119,6 @@ describe('changing a batch that is already configured', () => {
     expect(await shares(batchId)).toEqual(['M1 40.00 NOT_DUE', 'M2 30.00 NOT_DUE', 'M3 20.00 NOT_DUE', 'M4 10.00 NOT_DUE']);
     expect(await fees(courseId)).toEqual([
       { annexure_type_id: one, fee: '10000.00', effective_from: '2026-11-13', effective_to: null, status: 'ACTIVE' },
-      { annexure_type_id: two, fee: '11800.00', effective_from: '2027-01-01', effective_to: null, status: 'ACTIVE' },
     ]);
     const log = (await t.db.query<{ user_name: string; reason: string; before: object; after: object }>("SELECT user_name, reason, before, after FROM audit_logs WHERE action = 'batch.terms_revision' AND record_id = $1", [batchId])).rows;
     expect(log).toEqual([
@@ -131,32 +130,58 @@ describe('changing a batch that is already configured', () => {
     ]);
   });
 
-  it('a new fee is the fee of the course from the start date on; batches already configured keep theirs', async () => {
+  it('a new fee is of this batch alone: its course and every other batch keep theirs, and it stays until it is changed', async () => {
     const { batchId, courseId, programId } = await approvedBatch(t, 'ANNEXURE_1');
     const other = await makeBatch(t, { programId, courseId }, 'ANNEXURE_1');
     await t.as('super').post(`/batches/${other}/approve`);
     expect((await change(batchId, { fee: fee('12000.00', { gst_rate: '101' }) })).status).toBe(422);
     expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
-    expect((await fees(courseId)).map((f) => [f.fee, f.effective_from, f.effective_to, f.status])).toEqual([
-      ['10000.00', '2026-11-13', '2026-12-31', 'ACTIVE'],
-      ['12000.00', '2027-01-01', null, 'ACTIVE'],
-    ]);
-    /* Corrected once more: in force from the same day, so the one before it is switched off. */
+    expect((await change(batchId, { fee: fee('12000') })).body.message).toBe('Nothing to change: the batch already has this configuration.');
     expect((await change(batchId, { fee: fee('12500.00') })).status).toBe(200);
-    expect((await fees(courseId)).map((f) => [f.fee, f.status])).toEqual([['10000.00', 'ACTIVE'], ['12000.00', 'INACTIVE'], ['12500.00', 'ACTIVE']]);
+    expect(await fees(courseId)).toEqual([{ annexure_type_id: one, fee: '10000.00', effective_from: '2026-11-13', effective_to: null, status: 'ACTIVE' }]);
     const of = async (id: string) => (await t.as('super').get(`/batches/${id}`)).body.data.snapshot;
-    expect(await of(batchId)).toMatchObject({ revision: 3, terms: { financial: { fee_per_student: '12500.00' } } });
+    expect(await of(batchId)).toMatchObject({ revision: 3, terms: { financial: { fee_per_student: '12500.00', own_fee: true, config_id: null } } });
+    expect((await t.db.query('SELECT financial_config_id FROM batch_financial_snapshots WHERE batch_id = $1 AND revision = 3', [batchId])).rows).toEqual([{ financial_config_id: null }]);
     expect(await of(other)).toMatchObject({ revision: 1, terms: { financial: { fee_per_student: '10000.00' } } });
+    /* A batch configured later takes the fee of the course. */
+    const next = await makeBatch(t, { programId, courseId }, 'ANNEXURE_1');
+    await t.as('super').post(`/batches/${next}/approve`);
+    expect(await of(next)).toMatchObject({ revision: 1, terms: { financial: { fee_per_student: '10000.00' } } });
+
+    /* Without a word about the fee it is kept; the course's is taken only when asked for. */
+    expect((await change(batchId, {})).body.message).toBe('Nothing to change: the batch already has this configuration.');
+    expect((await change(batchId, { fee: fee('9000.00'), course_fee: true })).status).toBe(422);
+    expect((await change(batchId, { course_fee: true })).status).toBe(200);
+    const back = await of(batchId);
+    expect(back).toMatchObject({ revision: 4, terms: { financial: { fee_per_student: '10000.00', version: 1 } } });
+    expect(back.terms.financial.own_fee).toBeUndefined();
   });
 
-  it('starts the batches that waited for that fee', async () => {
+  it('is refused a fee that a course could not have either', async () => {
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
+    for (const wrong of [fee('12000.00', { gst_rate: '51' }), fee('12000.00', { tax_treatment: 'EXEMPT' }), fee('12000.00', { tax_treatment: 'EXEMPT', gst_rate: '0', fee_includes_gst: true }), fee('0')])
+      expect((await change(batchId, { fee: wrong })).status, JSON.stringify(wrong)).toBe(422);
+  });
+
+  it('charges a fee of its own as the course does: per month', async () => {
+    const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
+    await makeFinancialConfig(t, courseId, 'ANNEXURE_2', { pricing_method: 'PER_MONTH', billing_units: '3' });
+    const financial = async () => (await t.as('super').get(`/batches/${batchId}`)).body.data.snapshot.terms.financial;
+    expect((await change(batchId, { annexure_type_id: two, fee: fee('4000.00') })).status).toBe(200);
+    expect(await financial()).toMatchObject({ own_fee: true, fee_per_student: '4000.00', pricing_method: 'PER_MONTH', billing_units: '3.00' });
+    /* Under another Annexure it is no longer the batch's: the fee of the course there. */
+    expect((await change(batchId, { annexure_type_id: one })).status).toBe(200);
+    expect(await financial()).toMatchObject({ fee_per_student: '10000.00', pricing_method: 'PER_CANDIDATE', billing_units: null });
+  });
+
+  it('starts no other batch that waits for a fee of the course', async () => {
     const { batchId, courseId, programId } = await approvedBatch(t, 'ANNEXURE_1');
     const waiting = await makeBatch(t, { programId, courseId }, 'ANNEXURE_2');
     await t.as('super').post(`/batches/${waiting}/approve`);
     expect(await milestonesOf(t, waiting)).toHaveLength(0);
     const r = await change(batchId, { annexure_type_id: two, fee: fee('11800.00', { fee_includes_gst: true }) });
-    expect(r.body.message).toBe('Configuration of the batch changed. 1 waiting batch started its milestones.');
-    expect(await milestonesOf(t, waiting)).toHaveLength(4);
+    expect(r.body.message).toBe('Configuration of the batch changed.');
+    expect(await milestonesOf(t, waiting)).toHaveLength(0);
   });
 
   it('never touches an issued invoice: the Annexure is fixed while there is one, and a new fee reaches the others only', async () => {
