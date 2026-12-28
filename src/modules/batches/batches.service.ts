@@ -120,7 +120,7 @@ const unique = <T>(work: () => Promise<T>) =>
   work().catch((err) => {
     const c = violated(err);
     if (c === 'uq_batches_name') throw AppError.duplicate('This course already has a batch with this name');
-    if (c === 'uq_batches_external') throw AppError.duplicate('A batch with this third-party id already exists');
+    if (c === 'uq_batches_external') throw AppError.duplicate('A batch with this batch id already exists');
     throw err;
   });
 
@@ -204,6 +204,12 @@ async function checkRefs(db: Db, v: Partial<BatchInput>, errors: { field: string
   }
 }
 
+/* A batch typed in here again although the API has already brought it; two batches of an API may share a name (Q-26). */
+async function checkNotFromApi(db: Db, courseId: string | null, name: string | null) {
+  if (await one('SELECT 1 FROM batches WHERE course_id = $1 AND lower(name) = lower($2) AND external_id IS NOT NULL AND deleted_at IS NULL', [courseId, name], db))
+    throw AppError.duplicate('This course already has a batch with this name');
+}
+
 function checkValues(v: Partial<BatchInput>, errors: { field: string; message: string }[]) {
   if (v.start_date && v.end_date && v.end_date < v.start_date)
     errors.push({ field: 'body.end_date', message: 'Batch end date cannot be earlier than the start date' });
@@ -285,6 +291,7 @@ export const batchesService = {
         checkValues(body, errors);
         await checkRefs(tx, body, errors);
         if (errors.length) throw AppError.validation(errors);
+        await checkNotFromApi(tx, body.course_id, body.name);
         const sources = Object.fromEntries(
           (['program_id', 'course_id', 'centre_id', 'name', 'batch_quantity', 'approved_quantity', 'start_date', 'end_date', 'annexure_type_id'] as const)
             .filter((k) => body[k] != null)
@@ -350,6 +357,8 @@ export const batchesService = {
         checkValues(next as Partial<BatchInput>, errors);
         await checkRefs(tx, { program_id: next.program_id ?? undefined, course_id: body.course_id || body.program_id ? (next.course_id ?? undefined) : undefined, annexure_type_id: body.annexure_type_id, client_id: body.client_id ?? undefined, centre_id: next.centre_id !== before.centre_id ? next.centre_id : undefined }, errors);
         if (errors.length) throw AppError.validation(errors);
+        if (!before.external_id && (next.course_id !== before.course_id || next.name?.toLowerCase() !== before.name?.toLowerCase()))
+          await checkNotFromApi(tx, next.course_id, next.name);
         const sources = { ...before.field_sources };
         for (const f of fields) if (!['client_po_number', 'client_po_line_item', 'client_po_date', 'engagement_order', 'client_id', 'remarks'].includes(f) && !(f === 'centre_id' && before.centre_from)) sources[f] = 'MANUAL';
         await tx.query(
