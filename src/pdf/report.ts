@@ -51,7 +51,7 @@ export function renderReportPdf(r: RenderedReport): Promise<Buffer> {
     doc.moveDown(0.5);
     paragraph(doc, 'No records for these filters.', 9);
   }
-  footers(doc, 'SARTHI Invoicing', r.title);
+  footers(doc, 'Payment Portal', r.title);
   doc.end();
   return done;
 }

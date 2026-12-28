@@ -24,7 +24,7 @@ export function openDoc(info: { title: string; subject?: string; layout?: 'portr
     layout: info.layout ?? 'portrait',
     margins: { top: 36, bottom: 44, left: 36, right: 36 },
     bufferPages: true,
-    info: { Title: info.title, Subject: info.subject ?? info.title, Creator: 'SARTHI Invoicing', Producer: 'SARTHI Invoicing' },
+    info: { Title: info.title, Subject: info.subject ?? info.title, Creator: 'Payment Portal', Producer: 'Payment Portal' },
   });
   doc.registerFont('R', REGULAR);
   doc.registerFont('B', BOLD);

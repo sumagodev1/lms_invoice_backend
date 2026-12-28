@@ -308,7 +308,8 @@ export const milestoneConfigService = {
 
   /*
    * The invoice schedule of a set changed in one step: a new version with the same milestones and the new dates, in force from
-   * the given day. The version before ends the day before; one that would only have started on or after that day is replaced.
+   * the given day. The version before ends the day before; every one that would only have started on or after that day, within the
+   * time of the new one, is replaced.
    */
   schedule(who: By, id: string, body: { effective_from: string; items: ScheduleItem[] }) {
     return transaction(async (tx) => {
@@ -317,11 +318,17 @@ export const milestoneConfigService = {
       const s = await getSet(id, tx);
       if (s.status !== 'ACTIVE') throw AppError.state('Only the schedule of an active configuration can be changed here. Change a draft on its own page.');
       assertRange(body.effective_from, s.effective_to);
+      const replaced = await rows<{ id: string; version: number }>(
+        `SELECT id, version FROM milestone_config_sets
+         WHERE ${scopeSql} AND status = 'ACTIVE' AND effective_from >= $4::date AND ($5::date IS NULL OR effective_from <= $5::date) ORDER BY version FOR UPDATE`,
+        [s.annexure_type_id, s.program_id, s.course_id, body.effective_from, s.effective_to],
+        tx,
+      );
       /* A course fee may name one version: its batches would find no milestones after this, so that is settled first. */
       const named = await rows<{ course: string }>(
-        `SELECT c.name AS course FROM course_financial_configs f JOIN courses c ON c.id = f.course_id
-         WHERE f.milestone_config_set_id = $1 AND f.status = 'ACTIVE' ORDER BY c.name`,
-        [id],
+        `SELECT DISTINCT c.name AS course FROM course_financial_configs f JOIN courses c ON c.id = f.course_id
+         WHERE f.milestone_config_set_id = ANY($1::uuid[]) AND f.status = 'ACTIVE' ORDER BY c.name`,
+        [[id, ...replaced.map((r) => r.id)]],
         tx,
       );
       if (named.length)
@@ -334,10 +341,10 @@ export const milestoneConfigService = {
       const next = await newVersionIn(tx, who, id);
       await tx.query('UPDATE milestone_config_sets SET effective_from = $2 WHERE id = $1', [next.id, body.effective_from]);
       await writeItems(tx, next.id, items);
-      if (s.effective_from >= body.effective_from) {
-        await tx.query("UPDATE milestone_config_sets SET status = 'INACTIVE', updated_at = now(), updated_by = $2 WHERE id = $1", [id, who.id]);
+      for (const r of replaced) {
+        await tx.query("UPDATE milestone_config_sets SET status = 'INACTIVE', updated_at = now(), updated_by = $2 WHERE id = $1", [r.id, who.id]);
         await audit(tx, who, {
-          action: 'milestone_config.deactivate', entity: 'milestone_config', recordId: id, reason: `Replaced by version ${next.version}`,
+          action: 'milestone_config.deactivate', entity: 'milestone_config', recordId: r.id, reason: `Replaced by version ${next.version}`,
           before: { status: 'ACTIVE' }, after: { status: 'INACTIVE', replaced_by: next.id },
         });
       }

@@ -35,7 +35,7 @@ export async function annexureOfCourse(db: Db, courseId: string, on: string | nu
 }
 
 /* ── What a batch still needs before its milestones can start ─────────────────────────────────────────────────────── */
-export type NeedCode = 'VALUES' | 'COURSE' | 'SWITCHED_OFF' | 'ANNEXURE' | 'ANNEXURE_CHOICE' | 'FEE' | 'MILESTONES' | 'CONFIGURE' | 'STUDENTS' | 'DIFFERENCES';
+export type NeedCode = 'VALUES' | 'COURSE' | 'SWITCHED_OFF' | 'ANNEXURE' | 'ANNEXURE_CHOICE' | 'FEE' | 'MILESTONES' | 'FEE_TERMS' | 'CONFIGURE' | 'STUDENTS' | 'DIFFERENCES';
 export interface Need {
   code: NeedCode;
   text: string;
@@ -90,6 +90,7 @@ export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
     const on = `${displayDate(b.start_date)}, the start date of the batch`;
     if ('problem' in r && r.problem === 'NO_FINANCIAL_CONFIG') out.push({ code: 'FEE', text: `The course has no fee under the Annexure of this batch on ${on}` });
     else if ('problem' in r && r.problem === 'NO_MILESTONE_CONFIG') out.push({ code: 'MILESTONES', text: `The payment terms of the Annexure are not in force on ${on}: let them apply from that day or earlier` });
+    else if ('problem' in r && r.problem === 'PINNED_SET_NOT_ACTIVE') out.push({ code: 'FEE_TERMS', text: `The course fee is tied to one version of the payment terms, which is not in force on ${on}: deactivate this fee, then configure the batch again` });
     else if ('problem' in r && r.problem !== 'NOT_APPROVED') out.push({ code: 'MILESTONES', text: PROBLEM_TEXT[r.problem] });
   }
   /* Q-65: a started batch is configured on its own, by a person, also when its course has a fee (which is then filled in). */
