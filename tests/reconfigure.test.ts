@@ -81,10 +81,10 @@ describe('the started courses', () => {
     expect((await t.as('super').get('/lobby?state=OTHER')).status).toBe(422);
   });
 
-  it('a configured batch is read only: its Annexure is not changed by an ordinary edit', async () => {
-    const r = await t.as('super').patch(`/batches/${done}`, { annexure_type_id: two, reason: 'Another Annexure' });
+  it('a configured batch is read only: its quantity is not changed by an ordinary edit', async () => {
+    const r = await t.as('super').patch(`/batches/${done}`, { batch_quantity: 99, reason: 'Another quantity' });
     expect(r.status).toBe(409);
-    expect(r.body.message).toMatch(/already configured, so these are read only: annexure_type_id/);
+    expect(r.body.message).toMatch(/already configured, so these are read only: batch_quantity/);
     const waiting = await change(later, {});
     expect(waiting.status).toBe(409);
     expect(waiting.body.message).toBe('Only an approved batch can have its terms revised.');
@@ -124,10 +124,37 @@ describe('changing a batch that is already configured', () => {
     expect(log).toEqual([
       {
         user_name: 'Test super', reason: 'Configured wrongly',
-        before: expect.objectContaining({ revision: 1, annexure: 'Annexure 1', financial_config: expect.objectContaining({ fee_per_student: '10000.00' }) }),
-        after: expect.objectContaining({ revision: 2, annexure: 'Annexure 2', financial_config: expect.objectContaining({ fee_per_student: '11800.00' }) }),
+        before: expect.objectContaining({ revision: 1, annexure: 'Annexure 1', fee_per_student: '10000.00', fee_for_this_batch_only: false, fee_includes_gst: false }),
+        after: expect.objectContaining({ revision: 2, annexure: 'Annexure 2', fee_per_student: '11800.00', fee_for_this_batch_only: true, fee_includes_gst: true }),
       },
     ]);
+  });
+
+  it('takes another Annexure in an ordinary edit too, with a reason; the log names each thing that changed, and only that', async () => {
+    const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
+    const edit = (body: object, who: 'super' | 'user' = 'super') => t.as(who).patch(`/batches/${batchId}`, body);
+    const log = async () => (await t.db.query<{ action: string; reason: string; user_name: string; before: object; after: object }>("SELECT action, reason, user_name, before, after FROM audit_logs WHERE record_id = $1 AND action IN ('batch.update', 'batch.terms_revision') ORDER BY id", [batchId])).rows;
+    expect((await edit({ annexure_type_id: two })).status).toBe(422);
+    expect((await edit({ annexure_type_id: two, reason: 'Moved' }, 'user')).status).toBe(403);
+    /* The course has no fee under it: nothing of the edit is kept. */
+    expect((await edit({ annexure_type_id: two, remarks: 'Not kept', reason: 'Moved' })).status).toBe(409);
+    expect(await log()).toEqual([]);
+    await makeFinancialConfig(t, courseId, 'ANNEXURE_2');
+    const r = await edit({ annexure_type_id: two, remarks: 'Kept', reason: 'Moved' });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.data).toMatchObject({ annexure_name: 'Annexure 2', remarks: 'Kept', snapshot: { revision: 2, reason: 'Moved' } });
+    expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
+    const rows = await log();
+    expect(rows.map((x) => [x.action, x.reason, x.user_name])).toEqual([['batch.update', 'Moved', 'Test super'], ['batch.terms_revision', 'Moved', 'Test super'], ['batch.terms_revision', 'Configured wrongly', 'Test super']]);
+    expect(rows[0]).toMatchObject({ before: { remarks: null }, after: { remarks: 'Kept' } });
+    expect(rows[0]!.after).not.toHaveProperty('annexure_name');
+    expect(rows[1]).toMatchObject({ before: { annexure: 'Annexure 1' }, after: { annexure: 'Annexure 2' } });
+    expect(rows[2]!.before).toEqual({ revision: 2, fee_per_student: '10000.00', fee_for_this_batch_only: false, fee_includes_gst: true, course_fee_version: 1 });
+    expect(rows[2]!.after).toEqual({ revision: 3, snapshot_id: expect.any(String), fee_per_student: '12000.00', fee_for_this_batch_only: true, fee_includes_gst: false, course_fee_version: null });
+    /* With an invoice the Annexure is fixed here as well. */
+    expect((await edit({ annexure_type_id: one, reason: 'Back' })).status).toBe(200);
+    await invoiceFirst(batchId);
+    expect((await edit({ annexure_type_id: two, reason: 'Again' })).status).toBe(409);
   });
 
   it('a new fee is of this batch alone: its course and every other batch keep theirs, and it stays until it is changed', async () => {

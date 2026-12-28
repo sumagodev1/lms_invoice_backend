@@ -315,22 +315,25 @@ export const batchesService = {
     );
   },
 
-  update(who: By, id: string, body: Partial<BatchInput>, reason: string | undefined) {
+  /* mayRevise: whether the user may change the terms of a configured batch, so also its Annexure here (Q-58). */
+  update(who: By, id: string, body: Partial<BatchInput>, reason: string | undefined, mayRevise: boolean) {
     return unique(() =>
       transaction(async (tx) => {
         const status = await lock(tx, id);
         const before = await getBatchRow(id, tx);
         if (status === 'CANCELLED') throw AppError.state('A cancelled batch cannot be changed.');
         const fields = (Object.keys(body) as Field[]).filter((k) => body[k] !== undefined);
+        const otherAnnexure = status === 'APPROVED' && Boolean(before.snapshot_revision && body.annexure_type_id && body.annexure_type_id !== before.annexure_type_id);
         if (status === 'APPROVED') {
-          const locked = fields.filter((f) => !AFTER_APPROVAL.includes(f));
+          const locked = fields.filter((f) => !AFTER_APPROVAL.includes(f) && !(f === 'annexure_type_id' && before.snapshot_revision));
           if (locked.length)
             throw AppError.state(
               before.snapshot_revision
-                ? `The invoicing of this batch is already configured, so these are read only: ${locked.join(', ')}. Use Change configuration for its Annexure and fee.`
+                ? `The invoicing of this batch is already configured, so these are read only: ${locked.join(', ')}. Use Change configuration for its fee.`
                 : `After approval these cannot change: ${locked.join(', ')}. Program, course, Annexure and the original quantity are part of the financial terms.`,
             );
           if (!reason) throw AppError.validation([{ field: 'body.reason', message: 'Give a reason for changing an approved batch' }]);
+          if (otherAnnexure && !mayRevise) throw AppError.forbidden();
         }
         const next = {
           program_id: body.program_id ?? before.program_id,
@@ -377,7 +380,13 @@ export const batchesService = {
         delete d.after.milestones;
         delete d.before.updated_at;
         delete d.after.updated_at;
-        await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: d.before, after: d.after, reason });
+        /* Another Annexure is a new revision of the terms, which has a row of its own. */
+        if (otherAnnexure) for (const k of ['annexure_type_id', 'annexure_code', 'annexure_name', 'field_sources']) { delete d.before[k]; delete d.after[k]; }
+        if (Object.keys(d.after).length) await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: d.before, after: d.after, reason });
+        if (otherAnnexure) {
+          const r = await reviseTerms(tx, id, who, reason!);
+          if ('problem' in r) throw AppError.state(PROBLEM_TEXT[r.problem]);
+        }
         if (status === 'APPROVED') await refreshCounts(tx, who, id, reason!);
         return getBatch(id, tx);
       }),

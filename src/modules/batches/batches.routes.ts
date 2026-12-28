@@ -100,7 +100,7 @@ batchesApi.patch(
     auth: 'user',
     can: 'batches.edit',
     summary:
-      'Changes a batch. After approval only the name, centre, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason',
+      'Changes a batch. After approval only the name, centre, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason; once its invoicing is configured also the Annexure, while no invoice is issued (needs financial_config.activate), with the fee its course has under it',
     params: idParams,
     notFound: 'Batch not found',
     body: z
@@ -127,7 +127,7 @@ batchesApi.patch(
   },
   async (c) => {
     const { reason: why, ...body } = c.body;
-    const b = await batchesService.update(by(c), c.params.id, body, why);
+    const b = await batchesService.update(by(c), c.params.id, body, why, can(userOf(c.res), 'financial_config.activate'));
     /* One that has started elsewhere and now misses nothing goes on at once. */
     const more = b.status === 'DRAFT' ? await followUp(by(c)) : '';
     ok(c.res, more ? await batchesService.get(c.params.id) : b, more ? `Batch updated.${more}` : 'Batch updated');

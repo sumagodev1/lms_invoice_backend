@@ -2,7 +2,7 @@ import Decimal from 'decimal.js';
 import { json, one, rows, type Db } from '../../db/database';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
-import { audit } from '../../lib/audit';
+import { audit, changes } from '../../lib/audit';
 import { addDays, today } from '../../lib/dates';
 import { displayDate } from '../../lib/format';
 import { endFromSql } from '../../modules/batches/source-system';
@@ -75,6 +75,22 @@ export const PROBLEM_TEXT: Record<TermsProblem, string> = {
 const ITEM_COLUMNS = `sequence, code, name, description, percentage, eligibility_type, eligibility_condition, date_method,
   date_value, fixed_date, required_verifications, required_documents, requires_approval, placement_threshold,
   not_payable_after_days, payment_terms_days`;
+
+/* The terms of a batch field by field, for the audit log: what was changed can be read there without comparing two whole sets. */
+const termFields = ({ annexure, financial: f, milestone_set, milestones }: Terms) => ({
+  annexure: annexure.name,
+  fee_per_student: f.fee_per_student,
+  fee_for_this_batch_only: Boolean(f.own_fee),
+  pricing_method: f.pricing_method,
+  billing_units: f.billing_units,
+  fee_includes_gst: f.fee_includes_gst,
+  tax_treatment: f.tax_treatment,
+  gst_rate: f.gst_rate,
+  bid_reference: f.bid_reference,
+  course_fee_version: f.version,
+  payment_terms: `${milestone_set.name}, version ${milestone_set.version}`,
+  invoices: milestones.map((m) => `${m.code} ${m.name} ${m.percentage}%`),
+});
 
 const lockBatch = (db: Db, id: string) =>
   one<BatchRow>(
@@ -195,7 +211,7 @@ export async function initializeFinancialWorkflow(
     action: 'batch.financial_snapshot',
     entity: 'batch',
     recordId: b.id,
-    after: { snapshot_id: snap.id, revision: 1, financial_config: r.terms.financial, milestone_set: r.terms.milestone_set },
+    after: { snapshot_id: snap.id, revision: 1, ...termFields(r.terms) },
   });
   await refreshBatch(db, b.id);
   return { initialized: true };
@@ -298,13 +314,14 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
   }
   const have = new Set(current.map((c) => c.sequence));
   await insertMilestones(db, b, snap.id, r.terms.milestones, defaultQuantity(b), new Set([...wanted].filter((s) => !have.has(s))));
+  const d = changes(termFields(last.terms), termFields(r.terms));
   await audit(db, who, {
     action: 'batch.terms_revision',
     entity: 'batch',
     recordId: b.id,
     reason,
-    before: { revision: last.revision, annexure: last.terms.annexure.name, financial_config: last.terms.financial, milestone_set: last.terms.milestone_set },
-    after: { snapshot_id: snap.id, revision, annexure: r.terms.annexure.name, financial_config: r.terms.financial, milestone_set: r.terms.milestone_set },
+    before: { revision: last.revision, ...d.before },
+    after: { snapshot_id: snap.id, revision, ...d.after },
   });
   await refreshBatch(db, b.id);
   return { revision };
