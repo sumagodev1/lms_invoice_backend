@@ -40,7 +40,7 @@ export function openApiDocument(prefix: string) {
     }
   return new OpenApiGeneratorV3(registry.definitions).generateDocument({
     openapi: '3.0.3',
-    info: { title: 'Payment Portal API', version: '0.2.0', description: 'PO, Annexure-wise invoicing, milestones and payments.' },
+    info: { title: 'SARTHI Invoicing API', version: '0.2.0', description: 'PO, Annexure-wise invoicing, milestones and payments.' },
   });
 }
 

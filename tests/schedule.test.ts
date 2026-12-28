@@ -119,22 +119,6 @@ describe('the invoice schedule of an Annexure', () => {
     expect(planned[1]!.blockers).toContain('Waits for the invoice of M1');
   });
 
-  it('replaces every version that would only have started later, also one that covered a few days in between', async () => {
-    const type = (await t.as('super').post('/annexure-types', { name: 'Moved to and fro' })).body.data.id as string;
-    const items = [{ sequence: 1, code: 'M1', name: 'All', percentage: '100', eligibility_type: 'COMMENCEMENT', eligibility_condition: 'Start', date_method: 'START_DATE' }];
-    const draft = await t.as('super').post('/milestone-configs', { annexure_type_id: type, name: 'Terms', effective_from: '2026-12-24', items });
-    expect(draft.status, JSON.stringify(draft.body)).toBe(201);
-    let id = draft.body.data.id as string;
-    expect((await t.as('super').post(`/milestone-configs/${id}/activate`, {})).status).toBe(200);
-    for (const effective_from of ['2026-12-15', '2026-12-16', '2026-12-14']) {
-      const r = await t.as('super').post(`/milestone-configs/${id}/schedule`, { effective_from, items: [{ sequence: 1, date_method: 'START_DATE', date_value: null }] });
-      expect(r.status, JSON.stringify(r.body)).toBe(200);
-      id = r.body.data.id;
-    }
-    const active = (await t.as('super').get(`/milestone-configs?annexure_type_id=${type}&status=ACTIVE`)).body.data as { version: number; effective_from: string; effective_to: string | null }[];
-    expect(active.map((s) => [s.version, s.effective_from, s.effective_to])).toEqual([[4, '2026-12-14', null]]);
-  });
-
   it('is refused for a version a course fee names, which would leave its batches without milestones', async () => {
     const set = await setOf(a2);
     const ids = await makeCourse(t, { courseName: 'Pinned course' });

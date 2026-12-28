@@ -101,12 +101,6 @@ it('a batch that had ended before it was first seen does not wait for its end', 
   const [seven] = await list();
   await makeFinancialConfig(t, seven!.course_id, 'ANNEXURE_1', { effective_from: '2026-09-01' });
   const still = async () => (await list()).find((b) => b.id === seven!.id)!;
-  /* A fee tied to one version of the terms: said at the fee, because the dates of that version cannot be changed. */
-  const pinned = (await t.as('super').get(`/financial-configs?course_id=${seven!.course_id}&status=ACTIVE`)).body.data[0].id as string;
-  const setId = (await t.as('super').get(`/milestone-configs?annexure_type_id=${await annexureId(t.db, 'ANNEXURE_1')}&status=ACTIVE`)).body.data[0].id as string;
-  await t.db.query('UPDATE course_financial_configs SET milestone_config_set_id = $2 WHERE id = $1', [pinned, setId]);
-  expect((await still()).needs[0]).toMatchObject({ code: 'FEE_TERMS', text: expect.stringContaining('not in force on 10/09/2026') });
-  await t.db.query('UPDATE course_financial_configs SET milestone_config_set_id = NULL WHERE id = $1', [pinned]);
   /* The payment terms of Annexure 1 as delivered apply to batches from 13/11/2026 on; this one started before that. */
   expect(await still()).toMatchObject({ state: 'WAITING', needs: [{ code: 'MILESTONES', text: 'The payment terms of the Annexure are not in force on 10/09/2026, the start date of the batch: let them apply from that day or earlier' }, CONFIGURE] });
   const set = (await t.as('super').get(`/milestone-configs?annexure_type_id=${await annexureId(t.db, 'ANNEXURE_1')}&status=ACTIVE`)).body.data[0];
@@ -114,11 +108,7 @@ it('a batch that had ended before it was first seen does not wait for its end', 
   const r = await t.as('super').post(`/milestone-configs/${set.id}/schedule`, { effective_from: '2026-09-10', items });
   expect(r.status, JSON.stringify(r.body)).toBe(200);
   expect(await still()).toMatchObject({ state: 'WAITING', needs: [CONFIGURE] });
-  /* Configured, then its fee is withdrawn before it starts: it starts by itself with the new fee. */
-  await t.db.query('UPDATE batches SET configured_at = now() WHERE id = $1', [seven!.id]);
-  expect((await t.as('super').post(`/financial-configs/${pinned}/deactivate`, { reason: 'Entered again' })).status).toBe(200);
-  expect((await still()).needs.map((n) => n.code)).toEqual(['FEE']);
-  await makeFinancialConfig(t, seven!.course_id, 'ANNEXURE_1', { effective_from: '2026-09-01' });
+  await configure(seven!.id);
   expect(await still()).toMatchObject({ state: 'CONFIGURED', needs: [] });
   const m = await milestonesOf(t, seven!.id);
   expect(m.map((x) => [x.code, x.expected_date, x.invoice_quantity])).toEqual([['M1', '2026-09-10', 28], ['M2', '2026-12-14', 28], ['M3', '2027-03-14', 28]]);

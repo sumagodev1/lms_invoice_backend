@@ -60,9 +60,8 @@ const CONFIGURED = (b: string) => `(${b}.deleted_at IS NULL AND ${b}.status = 'A
 const FROM = `FROM batches b LEFT JOIN programs p ON p.id = b.program_id LEFT JOIN courses c ON c.id = b.course_id
   LEFT JOIN annexure_types t ON t.id = b.annexure_type_id LEFT JOIN centres ce ON ce.id = b.centre_id
   LEFT JOIN LATERAL (SELECT s.revision, s.terms, s.created_at, s.created_by FROM batch_financial_snapshots s WHERE s.batch_id = b.id ORDER BY s.revision DESC LIMIT 1) s ON true
-  LEFT JOIN users su ON su.id = s.created_by LEFT JOIN users cu ON cu.id = b.configured_by`;
-/* by: the system starts a batch once a person has configured it (Q-65), so its first terms have no user: that person is named. */
-const TERMS = `CASE WHEN s.revision IS NOT NULL THEN json_build_object('revision', s.revision, 'at', s.created_at, 'by', coalesce(su.name, cu.name), 'annexure_name', t.name,
+  LEFT JOIN users su ON su.id = s.created_by`;
+const TERMS = `CASE WHEN s.revision IS NOT NULL THEN json_build_object('revision', s.revision, 'at', s.created_at, 'by', su.name, 'annexure_name', t.name,
     'fee_per_student', s.terms#>>'{financial,fee_per_student}', 'fee_includes_gst', s.terms#>'{financial,fee_includes_gst}', 'pricing_method', s.terms#>>'{financial,pricing_method}',
     'billing_units', s.terms#>>'{financial,billing_units}', 'tax_treatment', s.terms#>>'{financial,tax_treatment}', 'gst_rate', s.terms#>>'{financial,gst_rate}',
     'milestones', (SELECT coalesce(json_agg(json_build_object('code', m.code, 'percentage', m.percentage::text, 'status', m.status,
@@ -185,6 +184,7 @@ export const lobbyService = {
     } catch (err) {
       const c = violated(err);
       if (c === 'uq_courses_name') throw AppError.duplicate('This course already exists here. Choose it, or give the new one another name.');
+      if (c === 'uq_batches_name') throw AppError.duplicate('This course already has a batch with the same name.');
       throw err;
     }
   },

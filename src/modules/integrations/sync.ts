@@ -20,8 +20,9 @@ import { pathValue, type Mappable } from './fields';
 import type { Recognised } from './recognise';
 
 /*
- * Batch synchronization (PRD §4.1–4.6). Each record of the API answer is matched to a SARTHI batch by its batch id and by nothing
- * else (OPEN_QUESTIONS Q-26), and handled in its own transaction, so one bad record does not stop the others:
+ * Batch synchronization (PRD §4.1–4.6). Each record of the API answer is matched to a SARTHI batch by its third-party id (or,
+ * once, to a hand-entered batch of the same course and name: OPEN_QUESTIONS Q-26) and handled in its own transaction, so one
+ * bad record does not stop the others:
  * - a new record becomes a Draft batch (source API); a record with missing values becomes an incomplete Draft;
  * - on a Draft, a field the API filled before is updated; a field entered by hand is never overwritten: the API value becomes
  *   a difference for review;
@@ -142,7 +143,7 @@ async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, wa
     const p = await one<{ id: string }>(`SELECT id FROM programs WHERE ${sql} AND deleted_at IS NULL`, [v], db);
     if (p) program_id = p.id;
     else if (c.auto_start) program_id = await addProgram(db, who, { id: short(pid, 120), code: short(pcode, 40), name: short(pname, 200) }, warn);
-    else warn(`Program "${v}" not found in Payment Portal`);
+    else warn(`Program "${v}" not found in SARTHI`);
   }
 
   /* Course: by third-party id, else code, else name (within the program when known). */
@@ -167,7 +168,7 @@ async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, wa
     if (found.length === 1) {
       values.course_id = found[0]!.id;
       program_id = found[0]!.program_id;
-    } else warn(found.length ? `Course "${v}" matches more than one course; map the course id or code` : `Course "${v}" not found in Payment Portal`);
+    } else warn(found.length ? `Course "${v}" matches more than one course; map the course id or code` : `Course "${v}" not found in SARTHI`);
   }
 
   const acode = raw('annexure_code');
@@ -330,21 +331,22 @@ async function openConflict(db: Db, who: By | null, b: Local, field: Field, loca
 
 async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, logId: string, warn: (m: string) => void, seen: Set<string>) {
   const inc = await read(db, who, c, record, warn);
-  if (seen.has(inc.external_id)) throw new Skip('The same batch id appears more than once in the answer; only the first is used');
+  if (seen.has(inc.external_id)) throw new Skip('The same third-party id appears more than once in the answer; only the first is used');
   seen.add(inc.external_id);
-  const b = await one<Local>(`SELECT ${LOCAL_COLUMNS} FROM batches WHERE external_id = $1 FOR UPDATE`, [inc.external_id], db);
-  if (b?.deleted_at) throw new Skip('This batch was deleted in Payment Portal as a draft; it is not created again');
+  let b = await one<Local>(`SELECT ${LOCAL_COLUMNS} FROM batches WHERE external_id = $1 FOR UPDATE`, [inc.external_id], db);
+  if (b?.deleted_at) throw new Skip('This batch was deleted in SARTHI as a draft; it is not created again');
+  let linked = false;
+  if (!b && typeof inc.values.course_id === 'string' && typeof inc.values.name === 'string') {
+    b = await one<Local>(
+      `SELECT ${LOCAL_COLUMNS} FROM batches WHERE course_id = $1 AND lower(name) = lower($2) AND external_id IS NULL AND deleted_at IS NULL
+         AND (centre_id IS NULL OR $3::uuid IS NULL OR centre_id = $3) FOR UPDATE`,
+      [inc.values.course_id, inc.values.name, inc.info.centre_id],
+      db,
+    );
+    linked = !!b;
+  }
 
   if (!b) {
-    /* Not taken for the same batch, but said once, so that the same students are not invoiced twice. */
-    if (typeof inc.values.course_id === 'string' && typeof inc.values.name === 'string') {
-      const byHand = await one(
-        `SELECT 1 FROM batches WHERE course_id = $1 AND lower(name) = lower($2) AND external_id IS NULL AND deleted_at IS NULL AND status <> 'CANCELLED'`,
-        [inc.values.course_id, inc.values.name],
-        db,
-      );
-      if (byHand) warn(`A batch entered by hand has the same course and name ("${inc.values.name}"). They are kept as two batches; if they are the same one, cancel or delete one of them`);
-    }
     const sources = Object.fromEntries(Object.keys(inc.values).map((k) => [k, 'API']));
     if (inc.program_id) sources.program_id = 'API';
     const v = inc.values;
@@ -423,19 +425,19 @@ async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, 
   const ended = ending && b.status === 'APPROVED';
   if (ended) await takeEnd(db, who, c, b, end, inc.info.external_ended_at!, sources, logId);
   const keys = Object.keys(set) as (Field | 'program_id')[];
-  if (keys.length) {
-    const assignments = keys.map((k, i) => `${k} = $${i + 3}`);
+  if (keys.length || linked) {
+    const assignments = keys.map((k, i) => `${k} = $${i + 4}`);
     await db.query(
-      `UPDATE batches SET ${[...assignments, 'field_sources = $2::jsonb', 'last_synced_at = now()', 'updated_at = now()'].join(', ')} WHERE id = $1`,
-      [b.id, json(sources), ...keys.map((k) => set[k])],
+      `UPDATE batches SET ${[...assignments, 'external_id = $2', 'field_sources = $3::jsonb', 'last_synced_at = now()', 'updated_at = now()'].join(', ')} WHERE id = $1`,
+      [b.id, inc.external_id, json(sources), ...keys.map((k) => set[k])],
     );
-    const before = Object.fromEntries(keys.map((k) => [k, b[k]]));
+    const before = Object.fromEntries(keys.map((k) => [k, b![k]]));
     await audit(db, who, {
       action: 'batch.sync_update',
       entity: 'batch',
       recordId: b.id,
-      before,
-      after: { ...set, sync_log_id: logId },
+      before: linked ? { ...before, external_id: null } : before,
+      after: { ...set, ...(linked ? { external_id: inc.external_id } : {}), sync_log_id: logId },
     });
     return { outcome: 'updated' as Outcome, conflicts };
   }
@@ -589,9 +591,11 @@ async function run(connection: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', wh
         const message =
           err instanceof Skip
             ? err.message
-            : constraint === 'uq_batches_external'
-              ? 'A batch with this batch id already exists'
-              : 'The record could not be saved';
+            : constraint === 'uq_batches_name'
+              ? 'Another batch of this course already has this name'
+              : constraint === 'uq_batches_external'
+                ? 'The same third-party id appears more than once in the answer'
+                : 'The record could not be saved';
         if (!(err instanceof Skip) && !constraint) logger.error({ err, configuration: c.id, record: label }, 'api sync record failed');
         note({ record: label, level: 'skipped', message });
       }

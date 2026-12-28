@@ -59,7 +59,7 @@ function write(cell: ExcelJS.Cell, column: ReportColumn, value: ReportRow[string
 
 export async function renderReportWorkbook(r: RenderedReport): Promise<Buffer> {
   const book = new ExcelJS.Workbook();
-  book.creator = 'Payment Portal';
+  book.creator = 'SARTHI Invoicing';
   /* A sheet name has at most 31 characters. */
   const sheet = book.addWorksheet(r.title.replace(/ Report$/, '').slice(0, 31), {
     pageSetup: { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
