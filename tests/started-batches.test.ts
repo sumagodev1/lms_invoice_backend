@@ -123,8 +123,8 @@ describe('a batch that has started in IPP', () => {
     expect((await inLobby('IPP batch 1'))!.needs.map((n) => n.code)).toEqual(['CONFIGURE']);
     await starts('IPP batch 1');
     expect(await inLobby('IPP batch 1')).toBeUndefined();
-    /* From then on it is listed as configured, by the system. */
-    expect((await t.as('super').get('/lobby?state=CONFIGURED')).body.data).toEqual([expect.objectContaining({ id: b.id, state: 'CONFIGURED', needs: [], external_code: 'IPP-B-0001' })]);
+    /* From then on it is listed as configured, by the person who did it. */
+    expect((await t.as('super').get('/lobby?state=CONFIGURED')).body.data).toEqual([expect.objectContaining({ id: b.id, state: 'CONFIGURED', needs: [], external_code: 'IPP-B-0001', configured: expect.objectContaining({ by: 'Test super' }) })]);
     expect((await t.as('super').get('/invoicing/batches?search=ipp-b-0001')).body.data).toEqual([expect.objectContaining({ id: b.id, name: b.name, external_code: 'IPP-B-0001', external_started_at: expect.any(String) })]);
     const m = await milestonesOf(t, b.id);
     expect(m.map((x) => [x.code, x.percentage, x.expected_date, x.invoice_quantity])).toEqual([['M1', '50.00', '2027-01-01', 28], ['M2', '40.00', '2027-03-31', 28], ['M3', '10.00', '2027-06-29', 28]]);
@@ -546,5 +546,24 @@ describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () =>
     await sync();
     expect((await configure((await inLobby('IPP batch 73'))!.id, 'user')).status).toBe(403);
     expect((await t.as('super').post('/lobby/00000000-0000-4000-8000-000000000000/configure', {})).status).toBe(404);
+  });
+
+  it('is configured or not by its batch id: not by its name, and still so after a rename and another synchronization', async () => {
+    const id = batch(74, course(70)).id;
+    started.push(batch(74, course(70), { name: 'Same name' }), batch(75, course(70), { name: 'Same name' }));
+    expect(await sync()).toMatchObject({ created: 2 });
+    const of = async (externalId: string) => (await t.db.query<{ id: string }>('SELECT id FROM batches WHERE external_id = $1', [externalId])).rows[0]!.id;
+    const states = async () => {
+      const list = (await t.as('super').get('/lobby?limit=200')).body.data as { id: string; external_code: string; state: string }[];
+      return Object.fromEntries(list.filter((b) => ['IPP-B-0074', 'IPP-B-0075'].includes(b.external_code)).map((b) => [b.external_code, b.state]));
+    };
+    const first = await of(id);
+    expect((await configure(first)).status).toBe(200);
+    expect(await states()).toEqual({ 'IPP-B-0074': 'CONFIGURED', 'IPP-B-0075': 'WAITING' });
+    /* Renamed there: the same batch, still configured; the other one still waits. */
+    started = started.map((b) => ((b as { id: string }).id === id ? { ...b, name: 'Another name' } : b));
+    expect(await sync()).toMatchObject({ created: 0 });
+    expect(await of(id)).toBe(first);
+    expect(await states()).toEqual({ 'IPP-B-0074': 'CONFIGURED', 'IPP-B-0075': 'WAITING' });
   });
 });

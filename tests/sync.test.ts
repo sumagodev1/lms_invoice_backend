@@ -187,7 +187,7 @@ describe('synchronization', () => {
     const messages = r.errors.map((e) => `${e.record}|${e.level}|${e.message}`);
     expect(messages).toEqual(
       expect.arrayContaining([
-        expect.stringMatching(/^EXT-3\|skipped\|The same third-party id appears more than once/),
+        expect.stringMatching(/^EXT-3\|skipped\|The same batch id appears more than once/),
         expect.stringMatching(/^#3\|skipped\|The record has no value in "[^"]+", the field entered as the batch id/),
         expect.stringMatching(/^EXT-4\|warning\|start_date "2027-13-45" is not a date/),
         expect.stringMatching(/^EXT-4\|warning\|Course "NOPE" not found/),
@@ -196,7 +196,7 @@ describe('synchronization', () => {
     expect(await batchByExternal('EXT-4')).toMatchObject({ status: 'DRAFT', course_id: null, start_date: null, end_date: '2027-03-31' });
   });
 
-  it('links a batch entered by hand with the same course and name (Q-26) instead of duplicating it', async () => {
+  it('does not take a batch entered by hand for the same one because of its name (Q-26): it says so, once', async () => {
     const course = await t.db.query<{ id: string; program_id: string }>("SELECT id, program_id FROM courses WHERE code = 'SYNC1'");
     const manual = await t.as('admin').post('/batches', {
       program_id: course.rows[0]!.program_id,
@@ -209,8 +209,37 @@ describe('synchronization', () => {
     });
     answer = { status: 200, body: { data: { items: [record({ batchId: 'EXT-9', batchName: 'Hand Batch', qty: 16, dates: { start: '01/02/2027', end: '30/04/2027' } })] } } };
     const r = await sync();
-    expect(r).toMatchObject({ created: 0, updated: 1, conflicts: 1 });
-    expect(await batchByExternal('EXT-9')).toMatchObject({ id: manual.body.data.id, batch_quantity: 15, source: 'MANUAL' });
+    expect(r).toMatchObject({ created: 1, updated: 0, skipped: 0, conflicts: 0 });
+    expect(r.errors).toEqual([expect.objectContaining({ record: 'EXT-9', level: 'warning', message: expect.stringMatching(/entered by hand has the same course and name/) })]);
+    expect((await batchByExternal('EXT-9')).id).not.toBe(manual.body.data.id);
+    const kept = await t.db.query('SELECT external_id, batch_quantity, source FROM batches WHERE id = $1', [manual.body.data.id]);
+    expect(kept.rows[0]).toEqual({ external_id: null, batch_quantity: 15, source: 'MANUAL' });
+    expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 0, unchanged: 1 });
+  });
+
+  it('a batch is its batch id: two ids with one name are two batches, one id with another name is the same batch', async () => {
+    const same = [record({ batchId: 'EXT-20', batchName: 'Shared name' }), record({ batchId: 'EXT-21', batchName: 'Shared name' })];
+    answer = { status: 200, body: { data: { items: same } } };
+    expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 2, skipped: 0 });
+    const before = await batchByExternal('EXT-21');
+    answer = { status: 200, body: { data: { items: [same[0], record({ batchId: 'EXT-21', batchName: 'Renamed' })] } } };
+    expect(await sync()).toMatchObject({ created: 0, updated: 1, unchanged: 1 });
+    expect(await batchByExternal('EXT-21')).toMatchObject({ id: before.id, name: 'Renamed' });
+    await expect(t.db.query("INSERT INTO batches (source, external_id) VALUES ('API', 'EXT-20')")).rejects.toThrow(/uq_batches_external/);
+  });
+
+  it('a batch entered by hand still cannot repeat a name of its course, by hand or from the API', async () => {
+    const course = await t.db.query<{ id: string; program_id: string }>("SELECT id, program_id FROM courses WHERE code = 'SYNC1'");
+    const enter = async (name: string) =>
+      t.as('admin').post('/batches', {
+        program_id: course.rows[0]!.program_id, course_id: course.rows[0]!.id, name, batch_quantity: 15, start_date: '2027-02-01', end_date: '2027-04-30',
+        annexure_type_id: await annexureId(t.db, 'ANNEXURE_1'),
+      });
+    expect((await enter('shared NAME')).status).toBe(409);
+    expect((await enter('hand batch')).status).toBe(409);
+    const other = await enter('Only by hand');
+    expect(other.status).toBe(201);
+    expect((await t.as('admin').patch(`/batches/${other.body.data.id}`, { name: 'Shared name' })).status).toBe(409);
   });
 
   it('a failing API is logged as failed and changes nothing', async () => {
