@@ -2,7 +2,7 @@ import { database, json, one, rows, transaction, type Db } from '../../db/databa
 import { workflowOf } from '../../domain/invoicing';
 import { needsPlacement } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
-import { replaceFee, type FeeInput } from '../config/financial.service';
+import { checkFee, type FeeInput } from '../config/financial.service';
 import { refreshCounts } from '../invoices/invoices.service';
 import { annexureOfCourse } from './start';
 import { centreFromSql, endFromSql, studentsFromSql } from './source-system';
@@ -438,15 +438,22 @@ export const batchesService = {
 
   /*
    * Changes the configuration of a batch whose invoicing is already configured (PRD §7.2, OPEN_QUESTIONS Q-58): to another
-   * Annexure, to another fee (which is the fee of its course from its start date on), or to what is in force now.
+   * Annexure, to another fee, or to what is in force now. The fee is then that of this batch alone: its course keeps its own, for
+   * every other batch. course_fee: back to the fee of the course. The engagement order is of the batch, not of its terms: changed alone,
+   * it makes no new revision.
    */
-  revise(who: By, id: string, { reason, annexure_type_id, fee }: { reason: string; annexure_type_id?: string; fee?: FeeInput }) {
+  revise(who: By, id: string, { reason, annexure_type_id, fee, course_fee, engagement_order }: { reason: string; annexure_type_id?: string; fee?: FeeInput; course_fee?: boolean; engagement_order?: string | null }) {
     return transaction(async (tx) => {
       const status = await lock(tx, id);
       if (status !== 'APPROVED') throw AppError.state('Only an approved batch can have its terms revised.');
       const b = await getBatchRow(id, tx);
       if (!b.snapshot_revision) throw AppError.state('The invoicing of this batch is not configured yet. Configure it in Started Courses.');
       const annexure = annexure_type_id ?? b.annexure_type_id!;
+      if (engagement_order !== undefined && engagement_order !== b.engagement_order) {
+        await tx.query('UPDATE batches SET engagement_order = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [id, engagement_order, who.id]);
+        await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: { engagement_order: b.engagement_order }, after: { engagement_order }, reason });
+        if (annexure === b.annexure_type_id && !fee && !course_fee) return getBatch(id, tx);
+      }
       if (annexure !== b.annexure_type_id) {
         const errors: { field: string; message: string }[] = [];
         await checkRefs(tx, { annexure_type_id: annexure }, errors);
@@ -456,8 +463,8 @@ export const batchesService = {
           [id, annexure, who.id],
         );
       }
-      if (fee) await replaceFee(tx, who, { course_id: b.course_id!, annexure_type_id: annexure, from: b.start_date! }, fee, reason);
-      const r = await reviseTerms(tx, id, who, reason);
+      if (fee) checkFee(fee, b.start_date!);
+      const r = await reviseTerms(tx, id, who, reason, fee ? { ...fee, bid_reference: fee.bid_reference ?? null } : course_fee ? 'COURSE' : undefined);
       if ('problem' in r) throw AppError.state(PROBLEM_TEXT[r.problem]);
       return getBatch(id, tx);
     });

@@ -196,34 +196,12 @@ async function deactivateIn(tx: Db, who: By, id: string, reason: string) {
   return getFinancial(id, tx);
 }
 
-export type FeeInput = Pick<FinancialInput, 'fee_per_student' | 'fee_includes_gst' | 'tax_treatment' | 'gst_rate' | 'bid_reference'>;
+export type FeeInput = Pick<FinancialInput, 'fee_per_student' | 'fee_includes_gst' | 'tax_treatment' | 'gst_rate' | 'bid_reference'> & Partial<Pick<FinancialInput, 'pricing_method' | 'billing_units'>>;
 
-/*
- * Another fee of a course under an Annexure from a day on, in force at once: a new version, for the rest as the one in force on
- * that day, whose place it takes. One that starts later stays as it is.
- */
-export async function replaceFee(tx: Db, who: By, of: { course_id: string; annexure_type_id: string; from: string }, fee: FeeInput, reason: string) {
-  await tx.query('SELECT 1 FROM courses WHERE id = $1 FOR UPDATE', [of.course_id]);
-  const active = await rows<FinancialRow>(
-    `${SELECT} WHERE f.course_id = $1 AND f.annexure_type_id = $2 AND f.status = 'ACTIVE' AND coalesce(f.effective_to, 'infinity') >= $3::date ORDER BY f.effective_from`,
-    [of.course_id, of.annexure_type_id, of.from],
-    tx,
-  );
-  const now = active.find((f) => f.effective_from <= of.from);
-  const later = active.find((f) => f.effective_from > of.from);
-  if (now?.effective_from === of.from) await deactivateIn(tx, who, now.id, reason);
-  const draft = await createIn(tx, who, {
-    ...fee,
-    course_id: of.course_id,
-    annexure_type_id: of.annexure_type_id,
-    pricing_method: (now?.pricing_method as FinancialInput['pricing_method'] | undefined) ?? 'PER_CANDIDATE',
-    billing_units: now?.billing_units ?? null,
-    milestone_config_set_id: now?.milestone_config_set_id ?? null,
-    effective_from: of.from,
-    effective_to: now ? now.effective_to : later ? dayBefore(later.effective_from) : null,
-    notes: reason,
-  });
-  return activateIn(tx, who, draft.id, true);
+/* A fee of one batch alone is held to the same rules as one of a course, those of the table included. */
+export function checkFee(fee: FeeInput, from: string) {
+  checkInput({ ...fee, pricing_method: fee.pricing_method ?? 'PER_CANDIDATE', effective_from: from });
+  if (Number(fee.gst_rate) > 50) throw AppError.validation([{ field: 'body.gst_rate', message: 'GST percentage cannot be more than 50' }]);
 }
 
 export const financialConfigService = {

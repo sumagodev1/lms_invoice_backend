@@ -41,8 +41,10 @@ export interface Terms {
   program: { id: string; name: string };
   course: { id: string; name: string; code: string | null; category: string | null; duration_value: number | null; duration_unit: string | null };
   financial: {
-    config_id: string;
-    version: number;
+    /* null: the fee of this batch alone (own_fee), which is no fee of its course. */
+    config_id: string | null;
+    version: number | null;
+    own_fee?: true;
     fee_per_student: string;
     fee_includes_gst: boolean;
     pricing_method: string;
@@ -56,6 +58,10 @@ export interface Terms {
   milestone_set: { id: string; name: string; version: number; effective_from: string; effective_to: string | null };
   milestones: MilestoneTerms[];
 }
+
+/* A fee of one batch alone. Without a pricing method it is charged as the course's fee under the Annexure is, else per candidate. */
+export type OwnFee = Pick<Terms['financial'], 'fee_per_student' | 'fee_includes_gst' | 'tax_treatment' | 'gst_rate' | 'bid_reference'> &
+  Partial<Pick<Terms['financial'], 'pricing_method' | 'billing_units'>>;
 
 export type TermsProblem = 'NOT_APPROVED' | 'NO_FINANCIAL_CONFIG' | 'NO_MILESTONE_CONFIG' | 'PINNED_SET_NOT_ACTIVE';
 
@@ -78,10 +84,10 @@ const lockBatch = (db: Db, id: string) =>
     db,
   );
 
-/* The terms a batch would get now: the configurations in force on its start date. */
-export async function resolveTerms(db: Db, b: BatchRow): Promise<{ terms: Terms } | { problem: TermsProblem }> {
+/* The terms a batch would get now: the configurations in force on its start date; with `own`, that fee instead of its course's. */
+export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Promise<{ terms: Terms } | { problem: TermsProblem }> {
   if (b.status !== 'APPROVED' || !b.course_id || !b.program_id || !b.annexure_type_id || !b.start_date) return { problem: 'NOT_APPROVED' };
-  const fin = await one<Terms['financial'] & { milestone_config_set_id: string | null }>(
+  const ofCourse = await one<Terms['financial'] & { milestone_config_set_id: string | null }>(
     `SELECT id AS config_id, version, fee_per_student, fee_includes_gst, pricing_method, billing_units, tax_treatment, gst_rate,
             bid_reference, effective_from, effective_to, milestone_config_set_id
      FROM course_financial_configs
@@ -91,6 +97,23 @@ export async function resolveTerms(db: Db, b: BatchRow): Promise<{ terms: Terms 
     [b.course_id, b.annexure_type_id, b.start_date],
     db,
   );
+  const fin = own
+    ? {
+        config_id: null,
+        version: null,
+        own_fee: true as const,
+        fee_per_student: new Decimal(own.fee_per_student).toFixed(2),
+        fee_includes_gst: own.fee_includes_gst,
+        pricing_method: own.pricing_method ?? ofCourse?.pricing_method ?? 'PER_CANDIDATE',
+        billing_units: own.pricing_method ? (own.billing_units ? new Decimal(own.billing_units).toFixed(2) : null) : (ofCourse?.billing_units ?? null),
+        tax_treatment: own.tax_treatment,
+        gst_rate: new Decimal(own.gst_rate).toFixed(2),
+        bid_reference: own.bid_reference,
+        effective_from: b.start_date,
+        effective_to: null,
+        milestone_config_set_id: ofCourse?.milestone_config_set_id ?? null,
+      }
+    : ofCourse;
   if (!fin) return { problem: 'NO_FINANCIAL_CONFIG' };
   const effective = `status = 'ACTIVE' AND effective_from <= $2::date AND (effective_to IS NULL OR effective_to >= $2::date)`;
   const set = fin.milestone_config_set_id
@@ -193,8 +216,11 @@ async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, In
  * A controlled revision of an approved batch's terms (PRD §7.2): a new snapshot from the configurations in force now, with a
  * reason. Milestones without an invoice take the new terms; a milestone with an invoice keeps its own. Another Annexure (set on
  * the batch before this) is only possible while no invoice is issued (OPEN_QUESTIONS Q-58).
+ *
+ * The fee: `fee` = one of this batch alone; 'COURSE' = that of its course. Without it, a batch with a fee of its own keeps it under
+ * the same Annexure; every other takes that of its course.
  */
-export async function reviseTerms(db: Db, batchId: string, who: By, reason: string): Promise<{ revision: number } | { problem: TermsProblem }> {
+export async function reviseTerms(db: Db, batchId: string, who: By, reason: string, fee?: OwnFee | 'COURSE'): Promise<{ revision: number } | { problem: TermsProblem }> {
   const b = await lockBatch(db, batchId);
   if (!b) return { problem: 'NOT_APPROVED' };
   const last = await one<{ id: string; revision: number; annexure_type_id: string; terms: Terms }>(
@@ -216,7 +242,11 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
     const codes = current.filter((m) => invoiced.has(m.id)).map((m) => m.code).join(', ');
     throw AppError.state(`${codes} of this batch ${invoiced.size > 1 ? 'are' : 'is'} already invoiced by ${last.terms.annexure.name}. The Annexure can change only after ${invoiced.size > 1 ? 'those invoices are' : 'that invoice is'} cancelled.`);
   }
-  const r = await resolveTerms(db, b);
+  const was = last.terms.financial;
+  const kept = was.own_fee && !otherAnnexure ? was : null;
+  /* Another amount under the same Annexure is charged as the batch's own fee was (per student, month or day), unless it says how. */
+  const own = fee === 'COURSE' ? null : fee ? { ...fee, ...(kept && !fee.pricing_method ? { pricing_method: kept.pricing_method, billing_units: kept.billing_units } : {}) } : kept;
+  const r = await resolveTerms(db, b, own);
   if ('problem' in r) return r;
   const wanted = new Set(r.terms.milestones.map((m) => m.sequence));
   const done = new Map(current.filter((m) => invoiced.has(m.id)).map((m) => [m.sequence, m]));
