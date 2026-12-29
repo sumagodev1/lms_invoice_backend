@@ -363,6 +363,111 @@ async function applyChanges(tx: Db, who: By, m: MilestoneRow, b: BatchRow, c: In
   if (recount) await changeCount(tx, who, m, { ...b, client_id: c.client_id ?? b.client_id }, c.quantity!, reason, mayExceed);
 }
 
+/*
+ * Issues the invoice of a milestone within a transaction. `keys` collects the stored PDFs: when the transaction fails, the caller
+ * removes them.
+ */
+export async function issueIn(tx: Db, who: By, milestoneId: string, keys: string[], expectedTotal?: string, changes?: InvoiceChanges, mayExceed = false) {
+  const locked = await lockMilestone(tx, milestoneId);
+  let b = await batchOf(tx, locked.batch_id);
+  const issued = await one<{ invoice_number: string }>("SELECT invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'ISSUED'", [milestoneId], tx);
+  if (issued) throw AppError.duplicate(`Invoice ${issued.invoice_number} is already issued for this milestone.`);
+  /* What the user changed in Generate invoice: saved with the invoice, or not at all. */
+  if (changes) {
+    await applyChanges(tx, who, locked, b, changes, mayExceed);
+    b = await batchOf(tx, locked.batch_id);
+  }
+  /* Every condition again, now (BR-11): the stored status may be older than the last change. */
+  await refreshBatch(tx, b.id);
+  const m = (await one<MilestoneRow>(`${MILESTONE} WHERE m.id = $1`, [milestoneId], tx))!;
+  if (!m.can_generate)
+    throw new AppError(
+      409,
+      m.status === 'NOT_ELIGIBLE' ? `Not eligible: ${m.not_eligible_reason ?? 'the milestone is not payable'}` : 'This milestone cannot be invoiced yet',
+      ERROR_CODES.INVALID_STATE,
+      (m.blockers.length ? m.blockers : [m.status]).map((message) => ({ message })),
+    );
+  const snap = await snapshotOf(tx, m.snapshot_id);
+  if (snap.terms.annexure.id !== b.annexure_type_id) throw AppError.state('The Annexure type of the batch differs from its financial terms. Revise the terms first.');
+  const seller = await invoiceSeller(tx);
+  const buyer = await invoiceBuyer(tx, b.client_id);
+  const annexure = (await one<{ invoice_description: string }>('SELECT invoice_description FROM annexure_types WHERE id = $1', [b.annexure_type_id], tx))!;
+  const settings = await getSettings(tx);
+  /* Q-66: no invoice with an empty reference. */
+  const po = await poReference(tx, b);
+  const missing = referencesMissing(b.engagement_order || buyer.engagement_order, po);
+  if (missing.length) throw AppError.validation(missing, 'The invoice needs its references before it is issued (Generate invoice asks for them)');
+  const date = today();
+  const dueDate = addDays(date, m.payment_terms_days ?? settings.payment_terms_days);
+  const replaced = await one<{ id: string; invoice_number: string }>(
+    "SELECT id, invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'CANCELLED' ORDER BY cancelled_at DESC LIMIT 1",
+    [m.id],
+    tx,
+  );
+  const number = await nextNumber(tx, 'INVOICE', settings.invoice_number_format, date, async (n) => !!(await one('SELECT 1 FROM invoices WHERE invoice_number = $1', [n], tx)));
+  if (number.length > INVOICE_NUMBER_MAX)
+    throw AppError.state(`The next invoice number, ${number}, is longer than the ${INVOICE_NUMBER_MAX} characters GST allows. Shorten the invoice number format in the settings.`);
+  const content = buildInvoiceContent({
+    number,
+    date,
+    dueDate,
+    terms: snap.terms,
+    descriptionFormat: annexure.invoice_description,
+    snapshotRevision: snap.revision,
+    batch: b,
+    milestone: m,
+    seller,
+    buyer,
+    po,
+    sacCode: await sacCodeOf(tx, snap.terms.course.id),
+    termsAndConditions: settings.invoice_terms,
+    footer: settings.invoice_footer,
+    replaces: replaced,
+    programmeFormat: settings.invoice_programme,
+    basisFormat: settings.invoice_basis,
+    declaration: settings.invoice_declaration,
+  });
+  if (expectedTotal !== undefined && !dec(expectedTotal).equals(content.tax.total))
+    throw AppError.state(`The invoice is now ₹${inr(content.tax.total)} for ${content.line.quantity} students, not ₹${inr(expectedTotal)}. Nothing was issued: check it and generate it again.`);
+  const pdf = await renderTaxInvoice(content, { logo: await logoOf(tx, seller.logo_document_id) });
+  const saved = await saveFile('invoices', 'pdf', pdf);
+  keys.push(saved.key);
+  const id = randomUUID();
+  const doc = (await one<{ id: string }>(
+    `INSERT INTO documents (owner_type, owner_id, kind, file_name, mime_type, size_bytes, sha256, storage_key, uploaded_by)
+     VALUES ('INVOICE', $1, 'INVOICE_PDF', $2, $3, $4, $5, $6, $7) RETURNING id`,
+    [id, `${number.replace(/[^A-Za-z0-9._-]+/g, '-')}.pdf`, PDF_MIME, saved.size, saved.sha256, saved.key, who.id],
+    tx,
+  ))!;
+  const t = content.tax;
+  await tx.query(
+    `INSERT INTO invoices (id, invoice_number, invoice_date, due_date, batch_id, milestone_id, snapshot_id, annexure_type_id, workflow,
+       company_profile_id, client_id, purchase_order_id, po_reference, milestone_code, milestone_name, percentage, quantity, unit_price,
+       tax_treatment, supply_type, taxable_amount, cgst_rate, cgst_amount, sgst_rate, sgst_amount, igst_rate, igst_amount, gst_amount,
+       total_amount, content, document_id, replaces_invoice_id, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,
+       $27, $28, $29, $30::jsonb, $31, $32, $33)`,
+    [
+      id, number, date, dueDate, b.id, m.id, m.snapshot_id, snap.terms.annexure.id, snap.terms.annexure.workflow, seller.id, buyer.id,
+      content.po?.purchase_order_id ?? null, content.po?.number ?? null, m.code, m.name, m.percentage, content.line.quantity,
+      content.line.unit_price, snap.terms.financial.tax_treatment, t.supply_type, t.taxable, t.cgst_rate, t.cgst, t.sgst_rate, t.sgst,
+      t.igst_rate, t.igst, t.gst, t.total, json(content), doc.id, replaced?.id ?? null, who.id,
+    ],
+  );
+  await audit(tx, who, {
+    action: 'invoice.generate',
+    entity: 'invoice',
+    recordId: id,
+    after: {
+      invoice_number: number, invoice_date: date, batch_id: b.id, milestone: m.code, workflow: snap.terms.annexure.workflow,
+      quantity: content.line.quantity, taxable: t.taxable, gst: t.gst, total: t.total, replaces: replaced?.invoice_number ?? null,
+      sha256: saved.sha256,
+    },
+  });
+  await refreshBatch(tx, b.id);
+  return getInvoice(id, tx);
+}
+
 export const invoicesService = {
   /*
    * The course-wise invoicing grid (PRD §8): a row per batch of a course, with its milestones as configured. A milestone without an
@@ -527,110 +632,11 @@ export const invoicesService = {
   /* ── Generate (PRD §21 step 8) ────────────────────────────────────────────────────────────────────────────────────── */
   /* `expectedTotal`: the total the user saw; if a quantity was changed since, nothing is issued and they are told. */
   async generate(who: By, milestoneId: string, expectedTotal?: string, changes?: InvoiceChanges, mayExceed = false) {
-    let savedKey: string | null = null;
+    const keys: string[] = [];
     try {
-      return await transaction(async (tx) => {
-        const locked = await lockMilestone(tx, milestoneId);
-        let b = await batchOf(tx, locked.batch_id);
-        const issued = await one<{ invoice_number: string }>("SELECT invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'ISSUED'", [milestoneId], tx);
-        if (issued) throw AppError.duplicate(`Invoice ${issued.invoice_number} is already issued for this milestone.`);
-        /* What the user changed in Generate invoice: saved with the invoice, or not at all. */
-        if (changes) {
-          await applyChanges(tx, who, locked, b, changes, mayExceed);
-          b = await batchOf(tx, locked.batch_id);
-        }
-        /* Every condition again, now (BR-11): the stored status may be older than the last change. */
-        await refreshBatch(tx, b.id);
-        const m = (await one<MilestoneRow>(`${MILESTONE} WHERE m.id = $1`, [milestoneId], tx))!;
-        if (!m.can_generate)
-          throw new AppError(
-            409,
-            m.status === 'NOT_ELIGIBLE' ? `Not eligible: ${m.not_eligible_reason ?? 'the milestone is not payable'}` : 'This milestone cannot be invoiced yet',
-            ERROR_CODES.INVALID_STATE,
-            (m.blockers.length ? m.blockers : [m.status]).map((message) => ({ message })),
-          );
-        const snap = await snapshotOf(tx, m.snapshot_id);
-        if (snap.terms.annexure.id !== b.annexure_type_id) throw AppError.state('The Annexure type of the batch differs from its financial terms. Revise the terms first.');
-        const seller = await invoiceSeller(tx);
-        const buyer = await invoiceBuyer(tx, b.client_id);
-        const annexure = (await one<{ invoice_description: string }>('SELECT invoice_description FROM annexure_types WHERE id = $1', [b.annexure_type_id], tx))!;
-        const settings = await getSettings(tx);
-        /* Q-66: no invoice with an empty reference. */
-        const po = await poReference(tx, b);
-        const missing = referencesMissing(b.engagement_order || buyer.engagement_order, po);
-        if (missing.length) throw AppError.validation(missing, 'The invoice needs its references before it is issued (Generate invoice asks for them)');
-        const date = today();
-        const dueDate = addDays(date, m.payment_terms_days ?? settings.payment_terms_days);
-        const replaced = await one<{ id: string; invoice_number: string }>(
-          "SELECT id, invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'CANCELLED' ORDER BY cancelled_at DESC LIMIT 1",
-          [m.id],
-          tx,
-        );
-        const number = await nextNumber(tx, 'INVOICE', settings.invoice_number_format, date, async (n) => !!(await one('SELECT 1 FROM invoices WHERE invoice_number = $1', [n], tx)));
-        if (number.length > INVOICE_NUMBER_MAX)
-          throw AppError.state(`The next invoice number, ${number}, is longer than the ${INVOICE_NUMBER_MAX} characters GST allows. Shorten the invoice number format in the settings.`);
-        const content = buildInvoiceContent({
-          number,
-          date,
-          dueDate,
-          terms: snap.terms,
-          descriptionFormat: annexure.invoice_description,
-          snapshotRevision: snap.revision,
-          batch: b,
-          milestone: m,
-          seller,
-          buyer,
-          po,
-          sacCode: await sacCodeOf(tx, snap.terms.course.id),
-          termsAndConditions: settings.invoice_terms,
-          footer: settings.invoice_footer,
-          replaces: replaced,
-          programmeFormat: settings.invoice_programme,
-          basisFormat: settings.invoice_basis,
-          declaration: settings.invoice_declaration,
-        });
-        if (expectedTotal !== undefined && !dec(expectedTotal).equals(content.tax.total))
-          throw AppError.state(`The invoice is now ₹${inr(content.tax.total)} for ${content.line.quantity} students, not ₹${inr(expectedTotal)}. Nothing was issued: check it and generate it again.`);
-        const pdf = await renderTaxInvoice(content, { logo: await logoOf(tx, seller.logo_document_id) });
-        const saved = await saveFile('invoices', 'pdf', pdf);
-        savedKey = saved.key;
-        const id = randomUUID();
-        const doc = (await one<{ id: string }>(
-          `INSERT INTO documents (owner_type, owner_id, kind, file_name, mime_type, size_bytes, sha256, storage_key, uploaded_by)
-           VALUES ('INVOICE', $1, 'INVOICE_PDF', $2, $3, $4, $5, $6, $7) RETURNING id`,
-          [id, `${number.replace(/[^A-Za-z0-9._-]+/g, '-')}.pdf`, PDF_MIME, saved.size, saved.sha256, saved.key, who.id],
-          tx,
-        ))!;
-        const t = content.tax;
-        await tx.query(
-          `INSERT INTO invoices (id, invoice_number, invoice_date, due_date, batch_id, milestone_id, snapshot_id, annexure_type_id, workflow,
-             company_profile_id, client_id, purchase_order_id, po_reference, milestone_code, milestone_name, percentage, quantity, unit_price,
-             tax_treatment, supply_type, taxable_amount, cgst_rate, cgst_amount, sgst_rate, sgst_amount, igst_rate, igst_amount, gst_amount,
-             total_amount, content, document_id, replaces_invoice_id, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,
-             $27, $28, $29, $30::jsonb, $31, $32, $33)`,
-          [
-            id, number, date, dueDate, b.id, m.id, m.snapshot_id, snap.terms.annexure.id, snap.terms.annexure.workflow, seller.id, buyer.id,
-            content.po?.purchase_order_id ?? null, content.po?.number ?? null, m.code, m.name, m.percentage, content.line.quantity,
-            content.line.unit_price, snap.terms.financial.tax_treatment, t.supply_type, t.taxable, t.cgst_rate, t.cgst, t.sgst_rate, t.sgst,
-            t.igst_rate, t.igst, t.gst, t.total, json(content), doc.id, replaced?.id ?? null, who.id,
-          ],
-        );
-        await audit(tx, who, {
-          action: 'invoice.generate',
-          entity: 'invoice',
-          recordId: id,
-          after: {
-            invoice_number: number, invoice_date: date, batch_id: b.id, milestone: m.code, workflow: snap.terms.annexure.workflow,
-            quantity: content.line.quantity, taxable: t.taxable, gst: t.gst, total: t.total, replaces: replaced?.invoice_number ?? null,
-            sha256: saved.sha256,
-          },
-        });
-        await refreshBatch(tx, b.id);
-        return getInvoice(id, tx);
-      });
+      return await transaction((tx) => issueIn(tx, who, milestoneId, keys, expectedTotal, changes, mayExceed));
     } catch (err) {
-      if (savedKey) await removeFile(savedKey);
+      for (const key of keys) await removeFile(key);
       if (violated(err) === 'uq_invoices_issued') throw AppError.duplicate('An invoice is already issued for this milestone.');
       throw err;
     }

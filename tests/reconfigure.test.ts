@@ -305,6 +305,45 @@ describe('changing a batch that is already configured', () => {
     expect((await t.db.query("SELECT reason FROM audit_logs WHERE action = 'invoice.cancel' AND record_id = $1", [invoice.id])).rows).toEqual([{ reason: 'Configured wrongly' }]);
   });
 
+  it('issues the invoices again on the new fee when asked to, also after the fee was changed; else they stay', async () => {
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
+    const first = await invoiceFirst(batchId);
+    const all = async () => (await t.db.query<{ id: string; invoice_number: string; status: string; taxable: string; replaces: string | null }>('SELECT id, invoice_number, status, taxable_amount::text AS taxable, replaces_invoice_id AS replaces FROM invoices WHERE batch_id = $1 ORDER BY created_at', [batchId])).rows;
+    const files = async () => (await t.db.query<{ n: number }>("SELECT count(*)::int AS n FROM documents WHERE owner_type = 'INVOICE'")).rows[0]!.n;
+    expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
+    expect((await all()).map((i) => [i.status, i.taxable])).toEqual([['ISSUED', '150000.00']]);
+    /* All or nothing: a refused fee cancels and issues nothing. */
+    const stored = await files();
+    expect((await change(batchId, { fee: fee('13000.00', { gst_rate: '51' }), reissue_invoices: [first.id] })).status).toBe(422);
+    expect((await change(batchId, { reissue_invoices: [batchId] })).status).toBe(409);
+    expect((await change(batchId, { annexure_type_id: two, fee: fee('9000.00'), reissue_invoices: [first.id] })).status).toBe(422);
+    expect(await all()).toHaveLength(1);
+    expect(await files()).toBe(stored);
+
+    /* The fee is 12,000 already; only the invoice was left behind. */
+    const r = await change(batchId, { reissue_invoices: [first.id] });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    let now = await all();
+    expect(now.map((i) => [i.status, i.taxable, i.replaces])).toEqual([['CANCELLED', '150000.00', null], ['ISSUED', '180000.00', first.id]]);
+    expect(r.body.message).toBe(`Configuration of the batch changed. Issued again: ${now[1]!.invoice_number}.`);
+    expect((await change(batchId, { reissue_invoices: [now[1]!.id] })).body.message).toBe('Nothing to change: the batch already has this configuration.');
+    expect(await all()).toHaveLength(2);
+
+    /* Together with the new fee, and with the engagement order alone. */
+    expect((await change(batchId, { fee: fee('14000.00'), reissue_invoices: [now[1]!.id] })).status).toBe(200);
+    now = await all();
+    expect(now.map((i) => i.taxable)).toEqual(['150000.00', '180000.00', '210000.00']);
+    const order = await change(batchId, { engagement_order: 'TEST/WO/77', reissue_invoices: [now[2]!.id] });
+    expect(order.status, JSON.stringify(order.body)).toBe(200);
+    now = await all();
+    expect(now.map((i) => i.status)).toEqual(['CANCELLED', 'CANCELLED', 'CANCELLED', 'ISSUED']);
+    expect((await t.db.query("SELECT content->'buyer'->>'engagement_order' AS o FROM invoices WHERE id = $1", [now[3]!.id])).rows).toEqual([{ o: 'TEST/WO/77' }]);
+    /* A payment prevents it. */
+    expect((await t.as('super').post(`/invoices/${now[3]!.id}/payments`, { amount: '1000.00', payment_date: '2027-01-05', payment_mode: 'NEFT', transaction_reference: 'TEST-2' })).status).toBe(201);
+    expect((await change(batchId, { fee: fee('15000.00'), reissue_invoices: [now[3]!.id] })).status).toBe(409);
+    expect(await all()).toHaveLength(4);
+  });
+
   it('keeps the whole at 100% when payment terms change after an invoice', async () => {
     const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
     await invoiceFirst(batchId);

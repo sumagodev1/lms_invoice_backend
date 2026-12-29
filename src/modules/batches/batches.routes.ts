@@ -190,7 +190,7 @@ batchesApi.post(
     auth: 'user',
     can: 'financial_config.activate',
     summary:
-      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (invoices already issued are cancelled with it when cancel_invoices names every one of them, which needs invoices.cancel and no payment on them; else only while none is issued), or to another fee, of this batch alone, with its pricing (needs financial_config.configure); course_fee = back to the fee of its course. engagement_order (needs batches.edit): alone, it leaves the terms as they are. Without either, a batch with a fee of its own keeps it under the same Annexure. Milestones with an invoice keep their terms',
+      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (invoices already issued are cancelled with it when cancel_invoices names every one of them, which needs invoices.cancel and no payment on them; else only while none is issued), or to another fee, of this batch alone, with its pricing (needs financial_config.configure); course_fee = back to the fee of its course. engagement_order (needs batches.edit): alone, it leaves the terms as they are. Without either, a batch with a fee of its own keeps it under the same Annexure. Milestones with an invoice keep their terms, unless reissue_invoices names every issued invoice (needs invoices.cancel and invoices.generate, and no payment on them): each is cancelled and a new one issued on the new terms, all or nothing',
     params: idParams,
     notFound: 'Batch not found',
     body: z
@@ -212,6 +212,7 @@ batchesApi.post(
         engagement_order: optionalText('Engagement order', 200).optional(),
         course_fee: flag('course_fee').optional(),
         cancel_invoices: z.array(uuid).min(1).max(100).optional(),
+        reissue_invoices: z.array(uuid).min(1).max(100).optional(),
       })
       .strict()
       .refine((v) => !(v.fee && v.course_fee), { path: ['course_fee'], message: 'Give a fee for this batch or take the fee of the course, not both' }),
@@ -219,9 +220,10 @@ batchesApi.post(
   async (c) => {
     if (c.body.fee && !can(userOf(c.res), 'financial_config.configure')) throw AppError.forbidden();
     if (c.body.engagement_order !== undefined && !can(userOf(c.res), 'batches.edit')) throw AppError.forbidden();
-    if (c.body.cancel_invoices && !can(userOf(c.res), 'invoices.cancel')) throw AppError.forbidden();
+    if ((c.body.cancel_invoices || c.body.reissue_invoices) && !can(userOf(c.res), 'invoices.cancel')) throw AppError.forbidden();
+    if (c.body.reissue_invoices && !can(userOf(c.res), 'invoices.generate')) throw AppError.forbidden();
     const b = await batchesService.revise(by(c), c.params.id, c.body);
-    ok(c.res, b, 'Configuration of the batch changed.');
+    ok(c.res, b, c.body.reissue_invoices ? `Configuration of the batch changed. Issued again: ${b.invoices.map((i) => i.invoice_number).join(', ')}.` : 'Configuration of the batch changed.');
   },
 );
 
