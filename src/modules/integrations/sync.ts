@@ -13,7 +13,7 @@ import { advanceBatches, annexureOfCourse } from '../batches/start';
 import { refreshCounts } from '../invoices/invoices.service';
 import { centreFromThere } from '../masters/centres.service';
 import { parseDate } from '../../lib/dates';
-import { displayDate } from '../../lib/format';
+import { batchText, displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
 import { ApiCallError, fetchRecords, type ApiConfigRow } from './client';
 import { pathValue, type Mappable } from './fields';
@@ -30,8 +30,8 @@ import type { Recognised } from './recognise';
  * A batch that has ended in the system it started in ends here too, with its final end date (takeEnd below). Its centre follows that
  * system; a centre that is new is added.
  * Programs and courses are added from the API only where the connection says so (auto_start). There a course is recognised by its
- * id, by a confirmed link, or by its code; one that only has the name of a course here waits in the lobby until somebody says
- * whether it is the same. Without auto_start a course that cannot be found leaves the course empty, with a warning in the log.
+ * id, by a link kept from before, by its code, or by its name in the same program; nobody is asked, because a batch is configured by
+ * its batch id and not by its course (Q-49). Without auto_start a course that cannot be found leaves the course empty, with a warning in the log.
  */
 type Field = 'name' | 'course_id' | 'batch_quantity' | 'approved_quantity' | 'start_date' | 'end_date' | 'annexure_type_id';
 const FIELDS: Field[] = ['name', 'course_id', 'batch_quantity', 'approved_quantity', 'start_date', 'end_date', 'annexure_type_id'];
@@ -64,6 +64,7 @@ class Skip extends Error {}
 
 interface Local {
   id: string;
+  external_code: string | null;
   status: string;
   program_id: string | null;
   course_id: string | null;
@@ -80,7 +81,7 @@ interface Local {
   deleted_at: Date | null;
 }
 
-const LOCAL_COLUMNS = `id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
+const LOCAL_COLUMNS = `id, external_code, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
   external_id, external_ended_at, centre_id, field_sources, deleted_at`;
 
 const present = (v: unknown) => v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
@@ -255,8 +256,8 @@ async function addProgram(db: Db, who: By | null, p: Named & { id: string | null
 }
 
 /*
- * The course of here that a course of the other system is: by its id or a confirmed link, else by its code, else a new one. null
- * when a course here only has the same name: two courses there may share a name, so a person says whether it is the same.
+ * The course of here that a course of the other system is: by its id or a kept link, else by its code, else by its name in the same
+ * program, else a new one. It only groups batches: each batch id has its own Annexure and fee (OPEN_QUESTIONS Q-49).
  */
 async function recogniseCourse(db: Db, who: By | null, there: Named & { id: string }, programId: string | null, warn: (m: string) => void) {
   const known = await one<{ id: string; program_id: string }>(
@@ -267,27 +268,36 @@ async function recogniseCourse(db: Db, who: By | null, there: Named & { id: stri
     db,
   );
   if (known) return known;
-  if (there.code) {
-    const coded = await one<{ id: string; program_id: string }>(
-      'SELECT id, program_id FROM courses WHERE deleted_at IS NULL AND external_id IS NULL AND lower(code) = lower($1) AND ($2::uuid IS NULL OR program_id = $2)',
-      [there.code, programId],
-      db,
+  const coded = there.code
+    ? await one<{ id: string; program_id: string }>(
+        'SELECT id, program_id FROM courses WHERE deleted_at IS NULL AND external_id IS NULL AND lower(code) = lower($1) AND ($2::uuid IS NULL OR program_id = $2)',
+        [there.code, programId],
+        db,
+      )
+    : null;
+  const same =
+    coded ??
+    (there.name && programId
+      ? await one<{ id: string; program_id: string }>(
+          `SELECT id, program_id FROM courses WHERE deleted_at IS NULL AND program_id = $1 AND lower(name) = lower($2)
+           ORDER BY is_active DESC, category IS NULL DESC, created_at, id LIMIT 1`,
+          [programId, there.name],
+          db,
+        )
+      : null);
+  if (same) {
+    await db.query(
+      `INSERT INTO course_links (external_id, external_name, course_id, created_by) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (external_id) DO UPDATE SET external_name = EXCLUDED.external_name, course_id = EXCLUDED.course_id, created_at = now(), created_by = EXCLUDED.created_by`,
+      [there.id, there.name, same.id, who?.id ?? null],
     );
-    if (coded) {
-      await db.query(
-        `INSERT INTO course_links (external_id, external_name, course_id, created_by) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (external_id) DO UPDATE SET external_name = EXCLUDED.external_name, course_id = EXCLUDED.course_id, created_at = now(), created_by = EXCLUDED.created_by`,
-        [there.id, there.name, coded.id, who?.id ?? null],
-      );
-      await audit(db, who, { action: 'course.link', entity: 'course', recordId: coded.id, after: { external_course: there } });
-      return coded;
-    }
+    await audit(db, who, { action: 'course.link', entity: 'course', recordId: same.id, after: { external_course: there } });
+    return same;
   }
   if (!there.name || there.name.length < 2 || !programId) {
     warn(programId ? 'The course is not known here and its name is missing' : 'The program is not known, so the course could not be added');
     return null;
   }
-  if (await one('SELECT 1 FROM courses WHERE deleted_at IS NULL AND program_id = $1 AND lower(name) = lower($2)', [programId, there.name], db)) return null;
   const codeTaken = there.code ? !!(await one('SELECT 1 FROM courses WHERE deleted_at IS NULL AND lower(code) = lower($1)', [there.code], db)) : true;
   const r = (await one<{ id: string }>(
     `INSERT INTO courses (program_id, name, code, source, external_id) VALUES ($1, $2, $3, 'API', $4) RETURNING id`,
@@ -343,7 +353,7 @@ async function openConflict(db: Db, who: By | null, b: Local, field: Field, loca
   await notify(db, {
     kind: 'BATCH_CHANGED',
     key: `changed:${r.id}:${createHash('sha256').update(String(json(apiValue))).digest('hex').slice(0, 16)}`,
-    title: `The ${FIELD_TEXT[field]} of ${b.name ?? 'a batch'} is different in the other system`,
+    title: `The ${FIELD_TEXT[field]} of ${batchText(b, 'a batch')} is different in the other system`,
     body: 'Nothing was changed here. Open the batch to take the new value or keep the one here.',
     batchId: b.id,
   });
@@ -503,7 +513,7 @@ async function takeEnd(db: Db, who: By | null, c: ApiConfigRow, b: Local, end: s
   await notify(db, {
     kind: 'BATCH_ENDED',
     key: `ended:${b.id}`,
-    title: `${b.name ?? 'A batch'} ended on ${displayDate(end ?? b.end_date)}`,
+    title: `${batchText(b, 'A batch')} ended on ${displayDate(end ?? b.end_date)}`,
     body: released.length
       ? `By ${annexure}: ${released.map((m) => `${m.code} ${m.name} (${Number(m.percentage)}%)${m.expected_date ? ` from ${displayDate(m.expected_date)}` : ''}`).join('; ')}.`
       : `${annexure} has no milestone left that depends on the end of the batch.`,
@@ -526,7 +536,7 @@ async function takeStudents(db: Db, who: By | null, c: ApiConfigRow, b: Local, s
   await notify(db, {
     kind: 'STUDENTS_CHANGED',
     key: `students:${b.id}:${logId}`,
-    title: `${b.name ?? 'A batch'} now has ${students} student${students === 1 ? '' : 's'} (${b.approved_quantity ?? 'not known'} before)`,
+    title: `${batchText(b, 'A batch')} now has ${students} student${students === 1 ? '' : 's'} (${b.approved_quantity ?? 'not known'} before)`,
     body: `Taken over from ${c.name}. Milestones without an invoice follow, unless a user set their count. Issued invoices stay as they are.`,
     batchId: b.id,
   });

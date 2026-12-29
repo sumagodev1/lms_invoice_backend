@@ -90,7 +90,7 @@ it('a batch once configured is read only in the list; the one left is still to c
   const [, twelve] = await list();
   await makeFinancialConfig(t, twelve!.course_id, 'ANNEXURE_1');
   expect((await list()).find((b) => b.id === twelve!.id)).toMatchObject({ state: 'WAITING', needs: [CONFIGURE] });
-  expect(await configure(twelve!.id)).toBe('Sample Batch 12 is configured and has started its milestones.');
+  expect(await configure(twelve!.id)).toBe('IPP-B-0012 · Sample Batch 12 is configured and has started its milestones.');
   expect((await list()).map((b) => [b.name, b.state])).toEqual([['Sample Batch 7', 'WAITING'], ['Sample Batch 12', 'CONFIGURED']]);
   /* The same answer again changes nothing and makes nothing twice. */
   expect(await sync()).toMatchObject({ created: 0, updated: 0, unchanged: 2, conflicts: 0, errors: [] });
@@ -138,7 +138,7 @@ it('takes over what the running system sends beside the sample', async () => {
   expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 4, skipped: 0, errors: [] });
   const [none, early, second, later] = await Promise.all([1, 2, 3, 4].map(async (n) => (await list()).find((b) => b.name === `Made-up Batch ${n}`)!));
   expect(none).toMatchObject({ state: 'WAITING', needs: [{ code: 'VALUES', text: 'Enter the start date, end date of the batch' }, CONFIGURE] });
-  expect(second).toMatchObject({ state: 'WAITING', needs: [{ code: 'COURSE', text: 'Confirm which course "PHP" is here' }] });
+  expect(second).toMatchObject({ state: 'WAITING', course_id: early!.course_id, needs: [{ code: 'ANNEXURE' }] });
   /* Of a course configured before: it waits for its own Configure, then starts (what was reported on 2026-12-21). */
   expect(later).toMatchObject({ state: 'WAITING', start_date: '2026-12-23', needs: [CONFIGURE] });
   await configure(later!.id);

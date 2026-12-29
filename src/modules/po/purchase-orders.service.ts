@@ -27,6 +27,7 @@ interface PoRow {
   status: 'ISSUED' | 'CANCELLED';
   batch_id: string;
   batch_name: string;
+  external_code: string | null;
   program_id: string;
   program_name: string;
   course_id: string;
@@ -52,7 +53,7 @@ interface PoRow {
   cancel_reason: string | null;
 }
 
-const SELECT = `SELECT po.id, po.po_number, po.po_date, po.status, po.batch_id, b.name AS batch_name, b.program_id, p.name AS program_name,
+const SELECT = `SELECT po.id, po.po_number, po.po_date, po.status, po.batch_id, b.name AS batch_name, b.external_code, b.program_id, p.name AS program_name,
     b.course_id, c.name AS course_name, b.centre_id, ce.name AS centre_name, a.code AS annexure_code, a.name AS annexure_name, po.quantity, po.taxable_amount::text,
     po.gst_amount::text, po.total_amount::text, po.template_id, t.code AS template_code, t.name AS template_name, po.template_version_id,
     po.template_version, po.document_id, po.created_at, uc.name AS created_by_name, po.cancelled_at, ux.name AS cancelled_by_name,
@@ -99,7 +100,7 @@ export const purchaseOrdersService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add("(po.po_number ILIKE '%' || ? || '%' OR b.name ILIKE '%' || ? || '%')", q.search);
+    if (q.search) add("(po.po_number ILIKE '%' || ? || '%' OR b.name ILIKE '%' || ? || '%' OR b.external_code ILIKE '%' || ? || '%')", q.search);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
     if (q.centre_id) add('b.centre_id = ?', q.centre_id);

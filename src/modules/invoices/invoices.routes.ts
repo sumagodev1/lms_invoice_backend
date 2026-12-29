@@ -4,11 +4,18 @@ import { Api, by, record } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { created, ok } from '../../http/respond';
 import { AppError } from '../../http/errors';
+import { INVOICE_NUMBER, INVOICE_NUMBER_MAX } from '../../domain/numbering';
 import { idParams, isoDate, optionalText, paging, positiveInt, reason, uuid } from '../../http/schemas';
 import { invoicesService } from './invoices.service';
 
 /* Batch-wise invoicing grid (PRD §8), milestone details and invoice quantity (§8.6, §9), invoices (§7, §10, §17). */
 export const invoicesApi = new Api('Invoicing');
+
+/* Typed before the invoice is issued (OPEN_QUESTIONS Q-77). */
+const numberAndDate = {
+  invoice_number: z.string().trim().regex(INVOICE_NUMBER, `At most ${INVOICE_NUMBER_MAX} characters: letters, digits, / and - (GST rule)`).optional(),
+  invoice_date: isoDate('Invoice date').optional(),
+};
 
 invoicesApi.get(
   '/invoicing/batches',
@@ -83,13 +90,26 @@ invoicesApi.get(
   async (c) => ok(c.res, await invoicesService.quantityHistory(c.params.id)),
 );
 
+invoicesApi.get(
+  '/batch-milestones/:id/next-invoice',
+  {
+    auth: 'user',
+    can: 'invoices.generate',
+    summary: 'The number the next invoice of this milestone would get on a date (today without one), and the first and last date it may have. Counts and saves nothing',
+    params: idParams,
+    notFound: 'Milestone not found',
+    query: z.object({ date: isoDate('Invoice date').optional() }).strict(),
+  },
+  async (c) => ok(c.res, await invoicesService.nextInvoice(c.params.id, c.query.date)),
+);
+
 invoicesApi.post(
   '/batch-milestones/:id/invoices',
   {
     auth: 'user',
     can: 'invoices.generate',
     summary:
-      "Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The client billed, the student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66)",
+      "Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The client billed, the student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66). Its number and date can be given too; without them it gets the next number and today (Q-77)",
     status: 201,
     params: idParams,
     notFound: 'Milestone not found',
@@ -104,6 +124,7 @@ invoicesApi.post(
         engagement_order: optionalText('Engagement Order', 200).optional(),
         /* Needed for a new student count, or a reference that replaces another. */
         reason: reason.optional(),
+        ...numberAndDate,
       })
       .strict(),
   },
@@ -155,13 +176,22 @@ invoicesApi.get(
   {
     auth: 'user',
     can: 'invoices.download',
-    summary: 'The Tax Invoice PDF exactly as it was issued',
+    summary: 'The Tax Invoice: the PDF exactly as it was issued, or with format=docx a Word file made from the same stored values',
     params: idParams,
     notFound: 'Invoice not found',
-    query: z.object({ inline: z.enum(['true', 'false']).optional() }).strict(),
-    file: 'The invoice PDF',
+    query: z.object({ inline: z.enum(['true', 'false']).optional(), format: z.enum(['pdf', 'docx']).default('pdf') }).strict(),
+    file: 'The invoice as PDF or Word',
   },
   async (c) => {
+    if (c.query.format === 'docx') {
+      const w = await invoicesService.word(c.params.id);
+      await record(c, { action: 'invoice.download', entity: 'invoice', recordId: c.params.id, after: { invoice_number: w.invoice_number, format: 'Word' } });
+      c.res.setHeader('Content-Type', w.mime_type);
+      c.res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(w.file_name)}`);
+      c.res.setHeader('X-Content-Type-Options', 'nosniff');
+      c.res.end(w.bytes);
+      return;
+    }
     const d = await invoicesService.download(c.params.id);
     await record(c, { action: c.query.inline === 'true' ? 'invoice.open' : 'invoice.download', entity: 'invoice', recordId: c.params.id, after: { invoice_number: d.invoice_number } });
     c.res.setHeader('Content-Type', d.mime_type);
@@ -209,11 +239,11 @@ invoicesApi.post(
     params: idParams,
     notFound: 'Invoice not found',
     /* expected_total: the new total the user was shown; refused (409) when it is no longer that. */
-    body: z.object({ reason, expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00') }).strict(),
+    body: z.object({ reason, expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00'), ...numberAndDate }).strict(),
   },
   async (c) => {
     if (!can(userOf(c.res), 'invoices.generate')) throw AppError.forbidden();
-    created(c.res, await invoicesService.regenerate(by(c), c.params.id, c.body.reason, c.body.expected_total), 'Invoice regenerated');
+    created(c.res, await invoicesService.regenerate(by(c), c.params.id, c.body.reason, c.body.expected_total, { invoice_number: c.body.invoice_number, invoice_date: c.body.invoice_date }), 'Invoice regenerated');
   },
 );
 

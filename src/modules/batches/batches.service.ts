@@ -268,7 +268,7 @@ export const batchesService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add(`(lower(b.name) LIKE ? OR lower(coalesce(b.external_id, '')) LIKE ? OR lower(c.name) LIKE ? OR lower(coalesce(ce.name, '')) LIKE ?)`, `%${q.search.toLowerCase()}%`);
+    if (q.search) add(`(lower(b.name) LIKE ? OR lower(coalesce(b.external_id, '')) LIKE ? OR lower(coalesce(b.external_code, '')) LIKE ? OR lower(c.name) LIKE ? OR lower(coalesce(ce.name, '')) LIKE ?)`, `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('b.program_id = ?', q.program_id);
     if (q.course_id) add('b.course_id = ?', q.course_id);
     if (q.centre_id) add('b.centre_id = ?', q.centre_id);
@@ -550,7 +550,7 @@ const CONFLICT_FIELDS = ['name', 'course_id', 'batch_quantity', 'approved_quanti
 export const conflictsService = {
   list: (q: { status?: string; batch_id?: string }) =>
     rows(
-      `SELECT x.id, x.batch_id, b.name AS batch_name, b.status AS batch_status, c.name AS course_name, x.field, x.local_value, x.api_value,
+      `SELECT x.id, x.batch_id, b.name AS batch_name, b.external_code, b.status AS batch_status, c.name AS course_name, x.field, x.local_value, x.api_value,
               x.status, x.detected_at, x.resolved_at, u.name AS resolved_by_name, x.resolution_note
        FROM batch_sync_conflicts x JOIN batches b ON b.id = x.batch_id LEFT JOIN courses c ON c.id = b.course_id
        LEFT JOIN users u ON u.id = x.resolved_by

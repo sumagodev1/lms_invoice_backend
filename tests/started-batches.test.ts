@@ -81,7 +81,6 @@ interface Waiting {
   centre_name: string;
   course_id: string | null;
   needs: { code: string; text: string }[];
-  suggestions: { id: string }[];
 }
 const lobby = async () => (await t.as('super').get('/lobby?state=WAITING&limit=200')).body.data as Waiting[];
 const inLobby = async (name: string) => (await lobby()).find((b) => b.name === name);
@@ -90,7 +89,7 @@ const byName = async (name: string) => (await t.db.query<{ id: string; status: s
 const configure = (id: string, as: 'super' | 'user' = 'super') => t.as(as).post(`/lobby/${id}/configure`, {});
 const starts = async (name: string) => {
   const r = await configure((await byName(name)).id);
-  expect(r.body.message).toBe(`${name} is configured and has started its milestones.`);
+  expect(r.body.message).toBe(`IPP-B-${name.replace(/\D/g, '').padStart(4, '0')} · ${name} is configured and has started its milestones.`);
 };
 /* What its invoices print: entered by a person, the other system does not have it. */
 const references = (batchId: string) =>
@@ -108,7 +107,7 @@ describe('a batch that has started in IPP', () => {
     expect((await t.as('super').get('/lobby/count')).body.data).toEqual({ waiting: 1, configured: 0 });
     expect((await t.as('super').get('/centres')).body.data).toEqual([expect.objectContaining({ name: 'Sample Centre', code: 'NC-1', district_name: 'Sample District', source: 'API', batches: 1 })]);
     const n = await told(b.id);
-    expect(n).toEqual([expect.objectContaining({ kind: 'BATCH_WAITING', title: 'IPP batch 1 has started and waits in the lobby' })]);
+    expect(n).toEqual([expect.objectContaining({ kind: 'BATCH_WAITING', title: 'IPP-B-0001 · IPP batch 1 has started and waits in the lobby' })]);
     expect(n[0]!.body).toContain('Course of IPP 1, Sample Centre, 01/01/2027 to 31/03/2027');
     /* Asked again, nothing is made twice. */
     expect(await sync()).toMatchObject({ created: 0, updated: 0, unchanged: 1 });
@@ -163,7 +162,7 @@ describe('a batch that has started in IPP', () => {
     expect(log).toEqual([expect.objectContaining({ previous_quantity: 28, new_quantity: 27, previous_total: '165200.00', new_total: '159300.00', changed_by_name: 'System', reason: 'The number of students changed in IPP' })]);
     expect((await t.as('user').get(`/batch-milestones/${m3!.id}/quantity-history`)).body.data).toHaveLength(1);
     expect((await t.as('user').get(`/batch-milestones/${m2!.id}/quantity-history`)).body.data.map((q: { changed_by_name: string }) => q.changed_by_name)).toEqual(['Test user']);
-    expect((await told(b.id)).map((n) => n.title)).toContain('IPP batch 2 now has 27 students (28 before)');
+    expect((await told(b.id)).map((n) => n.title)).toContain('IPP-B-0002 · IPP batch 2 now has 27 students (28 before)');
     expect((await t.as('super').get('/reports/quantity-modifications')).body.data.map((r: { changed_by: string }) => r.changed_by).sort()).toEqual(['System', 'System', 'Test user']);
     /* Asked again, nothing more; no number or none at all never counts as "everybody". */
     expect(await sync()).toMatchObject({ updated: 0 });
@@ -190,7 +189,7 @@ describe('a batch that has started in IPP', () => {
     started[0] = batch(1, course(1), { end_date: '2027-04-05' });
     expect(await sync()).toMatchObject({ conflicts: 1 });
     expect((await byName('IPP batch 1')).end_date).toBe('2027-03-31');
-    expect((await told(b.id)).map((n) => n.title)).toContain('The end date of IPP batch 1 is different in the other system');
+    expect((await told(b.id)).map((n) => n.title)).toContain('The end date of IPP-B-0001 · IPP batch 1 is different in the other system');
     await sync();
     expect((await told(b.id)).filter((n) => n.kind === 'BATCH_CHANGED')).toHaveLength(1);
     const open = (await t.as('super').get(`/batches/${b.id}`)).body.data;
@@ -226,7 +225,7 @@ describe('a batch that has started in IPP', () => {
       expect(after[1]).toMatchObject({ status: 'DUE', can_generate: true, blockers: [] });
       const note = (await told(b.id)).filter((n) => n.kind === 'BATCH_ENDED');
       expect(note).toHaveLength(1);
-      expect(note[0]!.title).toBe('IPP batch 1 ended on 08/04/2027');
+      expect(note[0]!.title).toBe('IPP-B-0001 · IPP batch 1 ended on 08/04/2027');
       expect(note[0]!.body).toMatch(/^By Annexure 1: M2 .* \(40%\) from 08\/04\/2027; M3 .* \(10%\) from 07\/07\/2027\.$/);
       const log = (await t.db.query<{ reason: string }>("SELECT reason FROM audit_logs WHERE action = 'batch.end_from_api' AND record_id = $1", [b.id])).rows;
       expect(log).toEqual([{ reason: 'The batch ended in IPP' }]);
@@ -307,29 +306,28 @@ describe('a batch that has started in IPP', () => {
     expect(await here(`/invoicing/batches?centre_id=${mine.id}`)).toEqual(['IPP batch 50']);
   });
 
-  it('with a course only named like one here waits until somebody says whether it is the same, once for all its batches', async () => {
-    /* The same technology at another centre: another id and code. */
-    started.push(batch(3, { ...course(3), name: 'Course of IPP 1' }), batch(4, { ...course(3), name: 'Course of IPP 1' }));
+  it('with a course only named like one here takes that course by itself: nobody confirms it, and each batch id is still configured on its own', async () => {
+    /* The same technology at other centres: other ids and codes. */
+    started.push(batch(3, { ...course(3), name: 'Course of IPP 1' }), batch(4, { ...course(4), name: 'course of ipp 1' }));
     await sync();
-    const b = (await inLobby('IPP batch 3'))!;
-    expect(b.needs).toEqual([{ code: 'COURSE', text: 'Confirm which course "Course of IPP 1" is here' }]);
-    expect(b.suggestions).toHaveLength(1);
-    expect((await t.as('user').post(`/lobby/${b.id}/course`, { course_id: b.suggestions[0]!.id })).status).toBe(403);
-    expect((await t.as('super').post(`/lobby/${b.id}/course`, {})).status).toBe(422);
-    const r = await t.as('super').post(`/lobby/${b.id}/course`, { course_id: b.suggestions[0]!.id });
-    expect(r.body.message).toBe('Course confirmed for 2 batches.');
-    started.push(batch(5, { ...course(3), name: 'Course of IPP 1' }));
+    const first = await byName('IPP batch 1');
+    for (const n of [3, 4]) {
+      const b = (await inLobby(`IPP batch ${n}`))!;
+      expect(b.course_id).toBe(first.course_id);
+      expect(b.needs.map((x) => x.code)).toEqual(['CONFIGURE']);
+      expect((await t.as('super').post(`/lobby/${b.id}/course`, { course_id: b.course_id })).status).toBe(404);
+    }
+    expect((await t.db.query<{ external_id: string }>('SELECT external_id FROM course_links WHERE course_id = $1', [first.course_id])).rows.map((x) => x.external_id)).toEqual(expect.arrayContaining([course(3).id, course(4).id]));
+    /* A batch that waited for the confirmation before goes on with the next answer. */
+    await t.db.query("UPDATE batches SET course_id = NULL WHERE external_code = 'IPP-B-0004'");
+    expect((await inLobby('IPP batch 4'))!.needs.map((x) => x.code)).toEqual(['COURSE']);
     await sync();
-    expect((await inLobby('IPP batch 5'))!.needs.map((n) => n.code)).toEqual(['CONFIGURE']);
+    expect((await inLobby('IPP batch 4'))!.needs.map((x) => x.code)).toEqual(['CONFIGURE']);
   });
 
-  it('or is another course, added with a category', async () => {
-    started.push(batch(6, { ...course(6), name: 'Course of IPP 1' }));
-    await sync();
-    const b = (await inLobby('IPP batch 6'))!;
-    expect((await t.as('super').post(`/lobby/${b.id}/course`, { new_course: { name: 'Course of IPP 1' } })).status).toBe(409);
-    expect((await t.as('super').post(`/lobby/${b.id}/course`, { new_course: { name: 'Course of IPP 1', category: 'Evening' } })).status).toBe(200);
-    expect((await inLobby('IPP batch 6'))!.needs.map((n) => n.code)).toEqual(['ANNEXURE']);
+  it('is found by its batch id', async () => {
+    const found = await t.as('super').get('/batches?search=ipp-b-0003');
+    expect(found.body.data.map((b: { external_code: string }) => b.external_code)).toEqual(['IPP-B-0003']);
   });
 
   it('takes the course entered here by hand with the same code', async () => {
@@ -535,7 +533,7 @@ describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () =>
     /* Configured: this one starts at once, with the fee of its course; the other one still waits. */
     const r = await configure(a.id);
     expect(r.status, JSON.stringify(r.body)).toBe(200);
-    expect(r.body.message).toBe('IPP batch 70 is configured and has started its milestones.');
+    expect(r.body.message).toBe('IPP-B-0070 · IPP batch 70 is configured and has started its milestones.');
     expect((await byName('IPP batch 70')).status).toBe('APPROVED');
     expect(await milestonesOf(t, a.id)).toHaveLength(3);
     expect((await byName('IPP batch 71')).status).toBe('DRAFT');
@@ -544,7 +542,7 @@ describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () =>
     const log = await t.db.query<{ user_name: string; reason: string }>("SELECT user_name, reason FROM audit_logs WHERE action = 'batch.configure' AND record_id = $1", [a.id]);
     expect(log.rows).toEqual([{ user_name: 'Test super', reason: 'Configured in Started Courses' }]);
     expect((await t.db.query<{ configured_by: string | null }>('SELECT configured_by FROM batches WHERE id = $1', [a.id])).rows[0]!.configured_by).toBe(t.users.super.id);
-    expect((await configure(b.id)).body.message).toBe('IPP batch 71 is configured and has started its milestones.');
+    expect((await configure(b.id)).body.message).toBe('IPP-B-0071 · IPP batch 71 is configured and has started its milestones.');
   });
 
   it('is asked for its own Annexure and fee: another one than the course has is of this batch alone', async () => {
@@ -564,7 +562,7 @@ describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () =>
     expect((await inLobby('IPP batch 80'))!.needs).toEqual([CONFIGURE]);
     /* Another Annexure and fee. */
     const r = await send(a.id, { annexure_type_id: two, fee });
-    expect(r.body.message, JSON.stringify(r.body)).toBe('IPP batch 80 is configured and has started its milestones.');
+    expect(r.body.message, JSON.stringify(r.body)).toBe('IPP-B-0080 · IPP batch 80 is configured and has started its milestones.');
     expect(await terms(a.id)).toMatchObject({ annexure: { id: two }, financial: { own_fee: true, fee_per_student: '12000.00' } });
     const log = await t.db.query<{ after: object }>("SELECT after FROM audit_logs WHERE action = 'batch.configure' AND record_id = $1", [a.id]);
     expect(log.rows[0]!.after).toMatchObject({ annexure_type_id: two, fee_for_this_batch_only: true, fee_per_student: '12000.00' });
@@ -588,7 +586,7 @@ describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () =>
     await sync();
     const c = (await inLobby('IPP batch 72'))!;
     expect(c.needs.map((n) => n.code)).toEqual(['CONFIGURE', 'STUDENTS']);
-    expect((await configure(c.id)).body.message).toBe('IPP batch 72 is configured. It still waits: IPP has not given the number of students yet.');
+    expect((await configure(c.id)).body.message).toBe('IPP-B-0072 · IPP batch 72 is configured. It still waits: IPP has not given the number of students yet.');
     expect((await inLobby('IPP batch 72'))!.needs.map((n) => n.code)).toEqual(['STUDENTS']);
   });
 

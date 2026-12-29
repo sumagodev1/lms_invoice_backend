@@ -161,10 +161,11 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | PATCH | `/batch-milestones/:id/invoice-quantity` | `invoices.update_quantity` | Changes a milestone's invoice quantity with a reason (before its invoice is issued); amounts and GST are recalculated |
 | GET | `/batch-milestones/:id/quantity-preview` | `invoices.update_quantity` or `invoices.generate` | What the milestone would be invoiced at on another quantity, or for another client: taxable amount, GST and total. Saves nothing |
 | GET | `/batch-milestones/:id/quantity-history` | `invoices.view` | Every change of the invoice quantity of a milestone |
-| POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The client billed, the student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66) |
+| GET | `/batch-milestones/:id/next-invoice` | `invoices.generate` | The number the next invoice of this milestone would get on a date (today without one), and the first and last date it may have. Counts and saves nothing |
+| POST | `/batch-milestones/:id/invoices` | `invoices.generate` | Generates the milestone's tax invoice with the batch's Annexure service, after checking every condition again. The client billed, the student count and the references printed (Engagement Order, Batch-wise Order and its date) can be changed with it, and must be given when empty (OPEN_QUESTIONS Q-66). Its number and date can be given too; without them it gets the next number and today (Q-77) |
 | GET | `/invoices` | `invoices.view` | Invoices (invoice history), newest first, with what was received and the totals of the filter |
 | GET | `/invoices/:id` | `invoices.view` | One invoice with everything it prints |
-| GET | `/invoices/:id/download` | `invoices.download` | The Tax Invoice PDF exactly as it was issued |
+| GET | `/invoices/:id/download` | `invoices.download` | The Tax Invoice: the PDF exactly as it was issued, or with format=docx a Word file made from the same stored values |
 | GET | `/invoices/:id/logo` | `invoices.view` | The logo printed on an invoice, as it was when it was issued |
 | POST | `/invoices/:id/cancel` | `invoices.cancel` | Cancels an invoice with a reason (kept with its number and PDF); the milestone can then be invoiced again (a replacement) |
 | POST | `/invoices/:id/regenerate` | `invoices.cancel` | Issues an invoice again on the present terms of its batch (its fee was changed after it was issued), with a reason: it is cancelled and a new one with a new number replaces it, all or nothing, with the old and new amounts in the log. Refused while a payment is recorded on it, or when nothing changed (also needs invoices.generate) |
@@ -261,5 +262,4 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 |---|---|---|---|
 | GET | `/lobby` | `batches.view` | The started batches: first those waiting for their configuration, with what each still needs, then those of the other system whose invoicing is already configured, with what it follows |
 | GET | `/lobby/count` | `batches.view` | How many started batches wait for their configuration, and how many have it |
-| POST | `/lobby/:id/course` | `batches.edit` | Says which course the batch is of, for all batches of that course of the other system: an existing one, or a new one (which needs masters.create) |
 | POST | `/lobby/:id/configure` | `financial_config.configure` | Configures this started batch alone (OPEN_QUESTIONS Q-65): to its Annexure and fee (with the payment terms chosen, else those that usually apply). A fee other than that of its course under that Annexure is of this batch alone, and needs financial_config.activate; without a fee it takes the one of its course. It starts as soon as nothing else is missing |

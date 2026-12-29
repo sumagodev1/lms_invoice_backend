@@ -56,6 +56,19 @@ export const renderNumber = (format: string, date: string, value: number): strin
     token.startsWith('SEQ') ? String(value).padStart(pad ? Number(pad) : 1, '0') : dateToken(token, date),
   );
 
+/* A tax invoice number typed by a user (OPEN_QUESTIONS Q-77): what the GST rule allows. */
+export const INVOICE_NUMBER = new RegExp(`^[A-Za-z0-9/-]{1,${INVOICE_NUMBER_MAX}}$`);
+
+/* The number nextNumber would give now, to show it first. Nothing is counted: another document may still take it. */
+export async function peekNumber(db: Db, series: string, format: string, date: string, taken: (candidate: string) => Promise<boolean>): Promise<string> {
+  const last = (await one<{ last_value: number }>('SELECT last_value FROM number_sequences WHERE series = $1 AND scope = $2', [series, numberScope(format, date)], db))?.last_value ?? 0;
+  for (let n = last + 1; n <= last + 1000; n++) {
+    const candidate = renderNumber(format, date, n);
+    if (!(await taken(candidate))) return candidate;
+  }
+  throw new Error(`No free number in ${numberScope(format, date)}`);
+}
+
 /*
  * The next number of a series, inside the caller's transaction: the counter row stays locked until it ends, so numbers are
  * handed out one at a time, and a rollback gives the number back. `taken` says whether a number is already in use (two

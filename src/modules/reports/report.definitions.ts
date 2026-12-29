@@ -2,6 +2,7 @@ import { env } from '../../config/env';
 import { rows } from '../../db/database';
 import { MILESTONE_STATUSES } from '../../domain/milestones/types';
 import { daysBetween, today } from '../../lib/dates';
+import { batchText } from '../../lib/format';
 import { dec } from '../../lib/money';
 import {
   byCentre,
@@ -55,7 +56,7 @@ const LEDGER_DATE = 'Invoice date (expected date when not invoiced)';
 const toLedger = ({ status, ...f }: ReportFilter): DashboardFilter => ({ ...f, payment_status: status as PaymentStatus | undefined });
 const milestoneName = (code: string, name: string) => `${code} – ${name}`;
 
-const place = (r: LedgerRow) => ({ program_name: r.program_name, course_name: r.course_name, batch_name: r.batch_name, centre_name: r.centre_name, annexure_name: r.annexure_name });
+const place = (r: LedgerRow) => ({ program_name: r.program_name, course_name: r.course_name, batch_name: batchText({ external_code: r.external_code, name: r.batch_name }), centre_name: r.centre_name, annexure_name: r.annexure_name });
 const milestoneOf = (r: LedgerRow) => ({ ...place(r), milestone: milestoneName(r.code, r.name) });
 
 const amounts = (l: LedgerRow[]) => {
@@ -125,6 +126,7 @@ interface PaymentRecord {
   program_name: string;
   course_name: string;
   batch_name: string;
+  external_code: string | null;
   centre_name: string | null;
   annexure_name: string;
   milestone_code: string;
@@ -309,7 +311,7 @@ const DEFINITIONS: ReportDefinition[] = [
         invoice_number: p.invoice_number,
         program_name: p.program_name,
         course_name: p.course_name,
-        batch_name: p.batch_name,
+        batch_name: batchText({ external_code: p.external_code, name: p.batch_name }),
         centre_name: p.centre_name,
         annexure_name: p.annexure_name,
         milestone: milestoneName(p.milestone_code, p.milestone_name),
@@ -355,7 +357,7 @@ const DEFINITIONS: ReportDefinition[] = [
             due_date: x.expected_due_date,
             program_name: x.program_name,
             course_name: x.course_name,
-            batch_name: x.batch_name,
+            batch_name: batchText({ external_code: x.external_code, name: x.batch_name }),
             centre_name: x.centre_name,
             annexure_name: x.annexure_name,
             milestone: milestoneName(x.milestone_code, x.milestone_name),
@@ -450,7 +452,7 @@ const DEFINITIONS: ReportDefinition[] = [
       const w = conditions(f, { ...ON_BATCH, milestone: 'm.code', date: localDate('q.changed_at') });
       return {
         rows: await rows<ReportRow>(
-          `SELECT ${localTime('q.changed_at')} AS changed_at, p.name AS program_name, c.name AS course_name, b.name AS batch_name, ce.name AS centre_name, a.name AS annexure_name,
+          `SELECT ${localTime('q.changed_at')} AS changed_at, p.name AS program_name, c.name AS course_name, concat_ws(' · ', b.external_code, b.name) AS batch_name, ce.name AS centre_name, a.name AS annexure_name,
                   m.code || ' – ' || m.name AS milestone, q.previous_quantity, q.new_quantity, q.previous_total::text, q.new_total::text,
                   (q.new_total - q.previous_total)::text AS difference, CASE WHEN q.exceeds_limit THEN 'Yes' ELSE 'No' END AS above_limit,
                   q.reason, coalesce(u.name, 'System') AS changed_by
@@ -489,7 +491,7 @@ const DEFINITIONS: ReportDefinition[] = [
         payment_date: p.payment_date,
         status: p.status,
         invoice_number: p.invoice_number,
-        batch_name: p.batch_name,
+        batch_name: batchText({ external_code: p.external_code, name: p.batch_name }),
         centre_name: p.centre_name,
         milestone: milestoneName(p.milestone_code, p.milestone_name),
         amount: p.entry_type === 'REVERSAL' ? dec(p.amount).negated().toFixed(2) : p.amount,
@@ -520,7 +522,7 @@ const DEFINITIONS: ReportDefinition[] = [
       const w = conditions(f, { ...ON_BATCH, status: 'po.status', date: 'po.po_date' });
       return {
         rows: await rows<ReportRow>(
-          `SELECT po.po_number, po.po_date, p.name AS program_name, c.name AS course_name, b.name AS batch_name, ce.name AS centre_name, a.name AS annexure_name,
+          `SELECT po.po_number, po.po_date, p.name AS program_name, c.name AS course_name, concat_ws(' · ', b.external_code, b.name) AS batch_name, ce.name AS centre_name, a.name AS annexure_name,
                   t.name || ' v' || po.template_version AS template, po.quantity, po.taxable_amount::text, po.gst_amount::text, po.total_amount::text,
                   po.status, u.name AS generated_by, po.cancel_reason
            FROM purchase_orders po
@@ -553,7 +555,7 @@ const DEFINITIONS: ReportDefinition[] = [
       const w = conditions(f, { ...ON_BATCH, milestone: 'm.code', date: localDate('m.not_eligible_at') }, ["m.status = 'NOT_ELIGIBLE'", 'b.deleted_at IS NULL']);
       return {
         rows: await rows<ReportRow>(
-          `SELECT p.name AS program_name, c.name AS course_name, b.name AS batch_name, ce.name AS centre_name, a.name AS annexure_name, m.code || ' – ' || m.name AS milestone,
+          `SELECT p.name AS program_name, c.name AS course_name, concat_ws(' · ', b.external_code, b.name) AS batch_name, ce.name AS centre_name, a.name AS annexure_name, m.code || ' – ' || m.name AS milestone,
                   m.percentage::text, m.invoice_quantity AS quantity, m.expected_date, m.not_eligible_reason AS reason,
                   coalesce(u.name, 'System') AS marked_by, ${localTime('m.not_eligible_at')} AS marked_at
            FROM batch_milestones m

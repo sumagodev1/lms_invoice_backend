@@ -3,7 +3,7 @@ import { Api, by } from '../../http/api';
 import { can, userOf } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { ok } from '../../http/respond';
-import { idParams, optionalText, paging, text, uuid } from '../../http/schemas';
+import { idParams, paging, uuid } from '../../http/schemas';
 import { oneBatchFee } from './batches.routes';
 import { lobbyService } from './lobby.service';
 import { followUp } from './start';
@@ -32,29 +32,6 @@ lobbyApi.get('/lobby/count', { auth: 'user', can: 'batches.view', summary: 'How 
 );
 
 lobbyApi.post(
-  '/lobby/:id/course',
-  {
-    auth: 'user',
-    can: 'batches.edit',
-    summary: 'Says which course the batch is of, for all batches of that course of the other system: an existing one, or a new one (which needs masters.create)',
-    params: idParams,
-    notFound: 'Batch not found',
-    body: z
-      .object({
-        course_id: uuid.optional(),
-        new_course: z.object({ name: text('Course name', 2, 300), category: optionalText('Category', 300).optional() }).strict().optional(),
-      })
-      .strict()
-      .refine((b) => !b.course_id !== !b.new_course, 'Choose a course, or enter a new one'),
-  },
-  async (c) => {
-    if (c.body.new_course && !can(userOf(c.res), 'masters.create')) throw AppError.forbidden();
-    const r = await lobbyService.confirmCourse(by(c), c.params.id, c.body);
-    ok(c.res, r, `Course confirmed for ${r.batches} batch${r.batches === 1 ? '' : 'es'}.${await followUp(by(c))}`);
-  },
-);
-
-lobbyApi.post(
   '/lobby/:id/configure',
   {
     auth: 'user',
@@ -72,7 +49,7 @@ lobbyApi.post(
     const r = await lobbyService.configure(by(c), c.params.id, c.body);
     await followUp(by(c));
     const s = await lobbyService.standing(c.params.id);
-    const name = r.name ?? 'The batch';
+    const name = r.name;
     ok(
       c.res,
       s,

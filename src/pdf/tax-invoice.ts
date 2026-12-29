@@ -39,8 +39,8 @@ interface Cell {
   whole?: boolean;
 }
 
-const UNIT: Record<string, string> = { PER_CANDIDATE: 'Candidate', PER_MONTH: 'Month', PER_DAY: 'Day' };
-const plain = (n: string | null | undefined) => String(Number(n ?? 0));
+export const UNIT: Record<string, string> = { PER_CANDIDATE: 'Candidate', PER_MONTH: 'Month', PER_DAY: 'Day' };
+export const plain = (n: string | null | undefined) => String(Number(n ?? 0));
 const one = (text: string, bold = false): Para[] => [{ text, bold }];
 const label = (w: number, text: string, fill = LABEL_FILL): Cell => ({ w, paras: one(text, true), fill });
 const value = (w: number, text: string): Cell => ({ w, paras: one(text) });
@@ -98,7 +98,7 @@ function paragraph(doc: Doc, y: number, runs: Para[], size: number, opts: { befo
 }
 
 /* The logo across the top, centred, in a box of 450 × 51 points as the sample's, never larger than it was made. */
-function logoBox(doc: Doc, logo: Buffer | null): { width: number; height: number } | null {
+export function logoBox(doc: Doc, logo: Buffer | null): { width: number; height: number } | null {
   if (!logo) return null;
   try {
     const { width, height } = (doc as unknown as { openImage(b: Buffer): { width: number; height: number } }).openImage(logo);
@@ -133,7 +133,7 @@ function frame(doc: Doc, c: InvoiceContent, logo: Buffer | null) {
   }
 }
 
-function gstRows(c: InvoiceContent): [string, string][] {
+export function gstRows(c: InvoiceContent): [string, string][] {
   const t = c.tax;
   if (t.supply_type === 'INTRA_STATE') return [[`CGST @ ${plain(t.cgst_rate)}%`, inr(t.cgst)], [`SGST @ ${plain(t.sgst_rate)}%`, inr(t.sgst)]];
   if (t.supply_type === 'INTER_STATE') return [[`IGST @ ${plain(t.igst_rate)}%`, inr(t.igst)]];

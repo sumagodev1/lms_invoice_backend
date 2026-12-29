@@ -2,7 +2,7 @@ import { database, one, rows, type Db } from '../../db/database';
 import { initializeFinancialWorkflow, PROBLEM_TEXT, resolveTerms, type OwnFee } from '../../domain/milestones/engine';
 import type { By } from '../../http/api';
 import { audit } from '../../lib/audit';
-import { displayDate } from '../../lib/format';
+import { batchText, displayDate } from '../../lib/format';
 import { logger } from '../../lib/logger';
 import { notify } from '../notifications/notifications.service';
 import { studentsFromSql } from './source-system';
@@ -43,6 +43,7 @@ export interface Need {
 
 export interface WaitingBatch {
   id: string;
+  external_code: string | null;
   status: string;
   program_id: string | null;
   course_id: string | null;
@@ -58,7 +59,7 @@ export interface WaitingBatch {
   configured_at: Date | string | null;
   configured_fee: OwnFee | null;
 }
-export const WAITING_COLUMNS = `b.id, b.status, b.program_id, b.course_id, b.name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
+export const WAITING_COLUMNS = `b.id, b.external_code, b.status, b.program_id, b.course_id, b.name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
   b.annexure_type_id, b.external_course, ${studentsFromSql('b')} AS students_from, b.source, b.configured_at, b.configured_fee`;
 
 export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
@@ -69,7 +70,7 @@ export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
   if (values.length) out.push({ code: 'VALUES', text: `Enter the ${values.join(', ')} of the batch` });
   if (!b.course_id) {
     const there = b.external_course?.name;
-    out.push({ code: 'COURSE', text: there ? `Confirm which course "${there}" is here` : 'Choose the course' });
+    out.push({ code: 'COURSE', text: there ? `The course "${there}" could not be added by itself: choose the course` : 'Choose the course' });
     return out;
   }
   const off = await one<{ program: boolean; course: boolean; annexure: boolean }>(
@@ -155,7 +156,7 @@ async function approveStarted(): Promise<{ started: number; waiting: number }> {
           await notify(tx, {
             kind: 'BATCH_WAITING',
             key: `waiting:${id}`,
-            title: `${b.name ?? 'A batch'} has started and waits in the lobby`,
+            title: `${batchText(b, 'A batch')} has started and waits in the lobby`,
             body: `${about}. ${needs.map((n) => n.text).join('. ')}.`,
             batchId: id,
           });
@@ -174,7 +175,7 @@ async function approveStarted(): Promise<{ started: number; waiting: number }> {
         await notify(tx, {
           kind: 'BATCH_STARTED',
           key: `started:${id}`,
-          title: `${b.name} has started and is ready for invoicing`,
+          title: `${batchText(b, 'A batch')} has started and is ready for invoicing`,
           body: `${about}. Its milestones are planned by the Annexure of the course.`,
           batchId: id,
         });

@@ -80,3 +80,6 @@ export const addressLines = (address: string, most = 40): string[] =>
       }
       return out;
     });
+
+/* A batch as every message and report names it: its batch id first, which identifies it, then its name (OPEN_QUESTIONS Q-26). */
+export const batchText = (b: { external_code?: string | null; name?: string | null }, without = ''): string => [b.external_code, b.name].filter(Boolean).join(' · ') || without;

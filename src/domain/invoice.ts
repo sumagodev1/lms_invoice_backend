@@ -50,6 +50,8 @@ export interface Buyer {
 export interface InvoiceBatch {
   id: string;
   name: string;
+  /* Its batch id in the system it comes from; missing on invoices issued before it was kept. */
+  external_code?: string | null;
   /* Missing on invoices issued before centres were kept. */
   centre_name?: string | null;
   batch_quantity: number;

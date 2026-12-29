@@ -41,6 +41,8 @@ export interface LedgerRow {
   milestone_id: string;
   batch_id: string;
   batch_name: string;
+  /* Its batch id in the system it comes from. */
+  external_code: string | null;
   batch_status: string;
   batch_quantity: number;
   approved_quantity: number | null;
@@ -137,7 +139,7 @@ export async function ledger(f: DashboardFilter, db: Db = database()): Promise<L
   const raw = await rows<Raw>(
     `SELECT m.id AS milestone_id, m.batch_id, m.snapshot_id, m.sequence, m.code, m.name, m.percentage::text, m.eligibility_type, m.eligibility_condition,
             m.status, m.not_eligible_reason, m.expected_date, m.invoice_quantity,
-            b.name AS batch_name, b.status AS batch_status, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
+            b.name AS batch_name, b.external_code, b.status AS batch_status, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
             b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.centre_id, ce.name AS centre_name, ce.district_name, b.annexure_type_id, a.code AS annexure_code, a.name AS annexure_name,
             i.id AS invoice_id, i.invoice_number, i.invoice_date, i.due_date, i.quantity AS invoice_qty, i.taxable_amount::text AS inv_taxable,
             i.gst_amount::text AS inv_gst, i.total_amount::text AS inv_total, (${receivedSql('i')})::numeric(14,2)::text AS received
@@ -180,7 +182,7 @@ export async function ledger(f: DashboardFilter, db: Db = database()): Promise<L
       };
     }
     const row: LedgerRow = {
-      milestone_id: r.milestone_id, batch_id: r.batch_id, batch_name: r.batch_name, batch_status: r.batch_status, batch_quantity: r.batch_quantity,
+      milestone_id: r.milestone_id, batch_id: r.batch_id, batch_name: r.batch_name, external_code: r.external_code, batch_status: r.batch_status, batch_quantity: r.batch_quantity,
       approved_quantity: r.approved_quantity, start_date: r.start_date, end_date: r.end_date, program_id: r.program_id, program_name: r.program_name,
       course_id: r.course_id, course_name: r.course_name, centre_id: r.centre_id, centre_name: r.centre_name, district_name: r.district_name,
       annexure_type_id: r.annexure_type_id, annexure_code: r.annexure_code, annexure_name: r.annexure_name, sequence: r.sequence, code: r.code, name: r.name, percentage: r.percentage, eligibility_type: r.eligibility_type,
@@ -310,7 +312,7 @@ export function receivablesOf(l: LedgerRow[], days: number) {
 
 function ident(r: LedgerRow) {
   return {
-    milestone_id: r.milestone_id, batch_id: r.batch_id, batch_name: r.batch_name, program_id: r.program_id, program_name: r.program_name,
+    milestone_id: r.milestone_id, batch_id: r.batch_id, batch_name: r.batch_name, external_code: r.external_code, program_id: r.program_id, program_name: r.program_name,
     course_id: r.course_id, course_name: r.course_name, centre_id: r.centre_id, centre_name: r.centre_name,
     annexure_type_id: r.annexure_type_id, annexure_code: r.annexure_code, annexure_name: r.annexure_name, sequence: r.sequence, milestone_code: r.code, milestone_name: r.name, percentage: r.percentage,
   };
@@ -370,7 +372,7 @@ export const dashboardService = {
     const list = [...groupBy(l, (r) => r.batch_id).values()].map((g) => {
       const b = g[0]!;
       return {
-        batch_id: b.batch_id, batch_name: b.batch_name, batch_status: b.batch_status, program_id: b.program_id, program_name: b.program_name,
+        batch_id: b.batch_id, batch_name: b.batch_name, external_code: b.external_code, batch_status: b.batch_status, program_id: b.program_id, program_name: b.program_name,
         course_id: b.course_id, course_name: b.course_name, centre_id: b.centre_id, centre_name: b.centre_name, annexure_code: b.annexure_code, annexure_name: b.annexure_name,
         student_quantity: b.batch_quantity, approved_quantity: b.approved_quantity, ...money3(g),
       };
@@ -387,7 +389,7 @@ export const dashboardService = {
     const invoiceIds = invoiced(l).map((r) => r.invoice!.id);
     return {
       batch: {
-        id: b.batch_id, name: b.batch_name, status: b.batch_status, program_name: b.program_name, course_name: b.course_name, centre_name: b.centre_name, district_name: b.district_name,
+        id: b.batch_id, name: b.batch_name, external_code: b.external_code, status: b.batch_status, program_name: b.program_name, course_name: b.course_name, centre_name: b.centre_name, district_name: b.district_name,
         annexure_code: b.annexure_code, annexure_name: b.annexure_name, start_date: b.start_date, end_date: b.end_date, original_quantity: b.batch_quantity, approved_quantity: b.approved_quantity,
       },
       milestones: l.map((r) => ({
@@ -464,6 +466,7 @@ export const dashboardService = {
     const list = [...groupBy(l, (r) => r.batch_id).values()].map((g) => ({
       batch_id: g[0]!.batch_id,
       batch_name: g[0]!.batch_name,
+      external_code: g[0]!.external_code,
       program_name: g[0]!.program_name,
       course_name: g[0]!.course_name,
       centre_name: g[0]!.centre_name,

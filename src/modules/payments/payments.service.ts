@@ -230,7 +230,7 @@ export const paymentsService = {
     };
     if (q.search)
       add(
-        "(lower(x.transaction_number) LIKE ? OR lower(x.invoice_number) LIKE ? OR lower(coalesce(x.transaction_reference, '')) LIKE ? OR lower(x.batch_name) LIKE ?)",
+        "(lower(x.transaction_number) LIKE ? OR lower(x.invoice_number) LIKE ? OR lower(coalesce(x.transaction_reference, '')) LIKE ? OR lower(x.batch_name) LIKE ? OR lower(coalesce(x.external_code, '')) LIKE ?)",
         `%${q.search.toLowerCase()}%`,
       );
     if (q.program_id) add('x.program_id = ?', q.program_id);

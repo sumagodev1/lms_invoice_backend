@@ -4,9 +4,9 @@ import type { OwnFee } from '../../domain/milestones/engine';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { clientOrderSql, orderFallbacks, pickOrder, type OrderFrom } from './engagement';
-import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
+import { batchText } from '../../lib/format';
 import { checkFee, checkMilestoneSet, type FeeInput } from '../config/financial.service';
 import { needsOf, WAITING_COLUMNS, type Need, type WaitingBatch } from './start';
 
@@ -54,8 +54,6 @@ interface LobbyRow extends WaitingBatch {
     milestones: { code: string; percentage: string; status: string; invoiced: boolean }[];
   } | null;
   needs: Need[];
-  /* Courses of the same program that could be the one it is called there: same name or code. */
-  suggestions: { id: string; name: string; code: string | null; category: string | null }[];
 }
 
 const hasTerms = (b: string) => `EXISTS (SELECT 1 FROM batch_financial_snapshots x WHERE x.batch_id = ${b}.id)`;
@@ -81,14 +79,6 @@ export interface LobbyQuery {
   centre_id?: string;
 }
 
-const suggest = (b: WaitingBatch) =>
-  rows<LobbyRow['suggestions'][number]>(
-    `SELECT id, name, code, category FROM courses
-     WHERE deleted_at IS NULL AND is_active AND ($1::uuid IS NULL OR program_id = $1) AND (lower(name) = lower($2) OR lower(code) = lower($3))
-     ORDER BY created_at LIMIT 5`,
-    [b.program_id, b.external_course?.name ?? '', b.external_course?.code ?? ''],
-  );
-
 const number = (v: string | number | null | undefined) => (v == null ? null : new Decimal(v).toFixed(2));
 
 export const lobbyService = {
@@ -106,8 +96,8 @@ export const lobbyService = {
     }
     const from = `${FROM} WHERE ${where.join(' AND ')}`;
     const total = (await one<{ n: number }>(`SELECT count(*)::int AS n ${from}`, params))!.n;
-    const list = await rows<Omit<LobbyRow, 'needs' | 'suggestions' | 'suggested_engagement_order' | 'suggested_from'>>(
-      `SELECT ${WAITING_COLUMNS}, b.external_id, b.external_code, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
+    const list = await rows<Omit<LobbyRow, 'needs' | 'suggested_engagement_order' | 'suggested_from'>>(
+      `SELECT ${WAITING_COLUMNS}, b.external_id, ce.code AS centre_code, ce.name AS centre_name, ce.district_name, b.external_started_at, b.external_ended_at,
               p.name AS program_name, c.name AS course_name, t.name AS annexure_name, b.created_at,
               CASE WHEN s.revision IS NULL THEN 'WAITING' ELSE 'CONFIGURED' END AS state, ${TERMS} AS configured,
               (SELECT min(w.start_date) FROM batches w WHERE w.course_id = b.course_id AND ${WAITING('w')}) AS waiting_from,
@@ -123,7 +113,7 @@ export const lobbyService = {
     for (const row of list) {
       const s = pickOrder(row.client_engagement_order, fallbacks);
       const b = { ...row, suggested_engagement_order: s.order, suggested_from: s.from };
-      data.push(b.state === 'CONFIGURED' ? { ...b, needs: [], suggestions: [] } : { ...b, needs: await needsOf(database(), b), suggestions: b.course_id ? [] : await suggest(b) });
+      data.push(b.state === 'CONFIGURED' ? { ...b, needs: [] } : { ...b, needs: await needsOf(database(), b) });
     }
     return { data, meta: pageMeta(q.page, q.limit, total) };
   },
@@ -134,76 +124,13 @@ export const lobbyService = {
     ))!,
 
   /*
-   * Says which course of here a course of the other system is, once and for all its batches: one that exists, or a new one named
-   * as given. Batches of it that waited for that take the course.
-   */
-  async confirmCourse(who: By, id: string, body: { course_id?: string; new_course?: { name: string; category?: string | null } }) {
-    try {
-      return await transaction(async (tx) => {
-        const b = await one<WaitingBatch>(`SELECT ${WAITING_COLUMNS} FROM batches b WHERE b.id = $1 AND b.deleted_at IS NULL FOR UPDATE`, [id], tx);
-        if (!b) throw AppError.notFound('Batch not found');
-        if (b.status !== 'DRAFT' || b.course_id) throw AppError.state('The course of this batch is already known.');
-        let course: { id: string; name: string; program_id: string };
-        if (body.course_id) {
-          const c = await one<{ id: string; name: string; program_id: string; is_active: boolean }>(
-            'SELECT id, name, program_id, is_active FROM courses WHERE id = $1 AND deleted_at IS NULL FOR SHARE',
-            [body.course_id],
-            tx,
-          );
-          const wrong = (message: string) => AppError.validation([{ field: 'body.course_id', message }]);
-          if (!c) throw wrong('Choose an existing course');
-          if (!c.is_active) throw wrong('This course is switched off');
-          if (b.program_id && c.program_id !== b.program_id) throw wrong('The course is not of the program of this batch');
-          course = c;
-        } else {
-          const n = body.new_course!;
-          if (!b.program_id) throw AppError.state('The program of this batch is not known. Enter it on the batch first.');
-          const c = (await one<{ id: string }>(
-            `INSERT INTO courses (program_id, name, category, source, created_by, updated_by) VALUES ($1, $2, $3, 'API', $4, $4) RETURNING id`,
-            [b.program_id, n.name, n.category ?? null, who.id],
-            tx,
-          ))!;
-          await audit(tx, who, { action: 'course.create', entity: 'course', recordId: c.id, after: { program_id: b.program_id, ...n, source: 'API' } });
-          course = { id: c.id, name: n.name, program_id: b.program_id };
-        }
-        const there = b.external_course;
-        if (there?.id) {
-          await tx.query(
-            `INSERT INTO course_links (external_id, external_name, course_id, created_by) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (external_id) DO UPDATE SET external_name = EXCLUDED.external_name, course_id = EXCLUDED.course_id, created_at = now(), created_by = EXCLUDED.created_by`,
-            [there.id, there.name, course.id, who.id],
-          );
-          await audit(tx, who, { action: 'course.link', entity: 'course', recordId: course.id, after: { external_course: there } });
-        }
-        const taken = await rows<{ id: string }>(
-          `UPDATE batches SET course_id = $2, program_id = $3, field_sources = field_sources || '{"course_id": "API", "program_id": "API"}'::jsonb,
-             updated_at = now(), updated_by = $4
-           WHERE course_id IS NULL AND status = 'DRAFT' AND deleted_at IS NULL
-             AND (id = $1 OR ($5::text IS NOT NULL AND external_course->>'id' = $5)) RETURNING id`,
-          [id, course.id, course.program_id, who.id, there?.id ?? null],
-          tx,
-        );
-        for (const t of taken)
-          await audit(tx, who, {
-            action: 'batch.update', entity: 'batch', recordId: t.id, before: { course_id: null }, after: { course_id: course.id }, reason: 'Course confirmed in the lobby',
-          });
-        return { course_id: course.id, course_name: course.name, batches: taken.length };
-      });
-    } catch (err) {
-      const c = violated(err);
-      if (c === 'uq_courses_name') throw AppError.duplicate('This course already exists here. Choose it, or give the new one another name.');
-      throw err;
-    }
-  },
-
-  /*
    * Q-65: a person configures this started batch: its Annexure and fee, asked for every batch, and its engagement order (saved
    * before). A fee other than the one of its course under that Annexure is kept for this batch alone (configured_fee) until it starts. It then goes on by itself like any other (modules/batches/start.ts); the batches of its course wait for their own.
    */
   async configure(who: By, id: string, { annexure_type_id, fee }: { annexure_type_id?: string; fee?: FeeInput & { milestone_config_set_id: string | null } } = {}) {
     return transaction(async (tx) => {
-      const b = await one<{ name: string | null; status: string; source: string; configured_at: Date | null; course_id: string | null; start_date: string | null; annexure_type_id: string | null }>(
-        'SELECT name, status, source, configured_at, course_id, start_date, annexure_type_id FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+      const b = await one<{ name: string | null; external_code: string | null; status: string; source: string; configured_at: Date | null; course_id: string | null; start_date: string | null; annexure_type_id: string | null }>(
+        'SELECT name, external_code, status, source, configured_at, course_id, start_date, annexure_type_id FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
         [id],
         tx,
       );
@@ -243,7 +170,7 @@ export const lobbyService = {
           reason: 'Configured in Started Courses',
         });
       }
-      return { name: b.name };
+      return { name: batchText(b, 'The batch') };
     });
   },
 

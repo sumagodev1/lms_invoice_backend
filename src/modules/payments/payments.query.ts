@@ -7,7 +7,7 @@ import { AppError } from '../../http/errors';
  * (shown as Updated By / Updated At, since the row itself is never changed).
  */
 export const PAYMENT_COLUMNS = `p.id, p.transaction_number, p.invoice_id, i.invoice_number, i.invoice_date, i.total_amount::text AS invoice_amount,
-    i.status AS invoice_status, i.batch_id, b.name AS batch_name, b.program_id, pr.name AS program_name, b.course_id, c.name AS course_name,
+    i.status AS invoice_status, i.batch_id, b.name AS batch_name, b.external_code, b.program_id, pr.name AS program_name, b.course_id, c.name AS course_name,
     b.centre_id, ce.name AS centre_name,
     i.annexure_type_id, a.code AS annexure_code, a.name AS annexure_name, i.milestone_id, i.milestone_code, i.milestone_name,
     p.entry_type, p.reverses_payment_id, rv.transaction_number AS reverses_transaction_number,

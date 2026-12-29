@@ -7,18 +7,19 @@ import { needsPlacement } from '../../domain/invoicing/workflow';
 import { refreshBatch, type Terms } from '../../domain/milestones/engine';
 import type { MilestoneTerms } from '../../domain/milestones/types';
 import { lockBatchOf } from '../../domain/locks';
-import { INVOICE_NUMBER_MAX, nextNumber } from '../../domain/numbering';
+import { INVOICE_NUMBER_MAX, nextNumber, peekNumber } from '../../domain/numbering';
 import type { By } from '../../http/api';
 import { AppError, ERROR_CODES } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
 import { audit, CHANGES_ONLY } from '../../lib/audit';
-import { addDays, today } from '../../lib/dates';
-import { inr } from '../../lib/format';
+import { addDays, daysBetween, today } from '../../lib/dates';
+import { displayDate, inr } from '../../lib/format';
 import { dec } from '../../lib/money';
 import { readBytes, readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderTaxInvoice } from '../../pdf/tax-invoice';
+import { DOCX_MIME, renderTaxInvoiceDocx } from '../../word/tax-invoice';
 import { endFromSql, studentsFromSql } from '../batches/source-system';
 import { suggestedBatchOrder } from '../batches/engagement';
 import { invoiceBuyer, invoiceSeller } from '../billing/billing.service';
@@ -59,7 +60,7 @@ const MILESTONE = `SELECT m.id, m.batch_id, m.snapshot_id, m.sequence, m.code, m
     m.invoice_quantity, m.invoice_quantity_source, m.status, m.can_generate, m.blockers, m.not_eligible_reason
   FROM batch_milestones m`;
 
-type BatchRow = InvoiceBatch & { status: string; client_id: string | null; annexure_type_id: string; students_from: string | null };
+type BatchRow = InvoiceBatch & { external_code: string | null; status: string; client_id: string | null; annexure_type_id: string; students_from: string | null };
 
 
 /* The batch first, then the milestone (domain/locks.ts). */
@@ -72,7 +73,7 @@ const lockMilestone = async (db: Db, id: string) => {
 
 const batchOf = (db: Db, id: string) =>
   one<BatchRow>(
-    `SELECT id, name, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_po_date, engagement_order, client_id,
+    `SELECT id, name, external_code, (SELECT ce.name FROM centres ce WHERE ce.id = batches.centre_id) AS centre_name, status, batch_quantity, approved_quantity, start_date, end_date, client_po_number, client_po_line_item, client_po_date, engagement_order, client_id,
             annexure_type_id, ${studentsFromSql('batches')} AS students_from
      FROM batches WHERE id = $1`,
     [id],
@@ -126,6 +127,18 @@ export interface InvoiceChanges {
   client_po_date?: string | null;
   engagement_order?: string | null;
   reason?: string;
+  /* Typed before it is issued; without them the next number and today (OPEN_QUESTIONS Q-77). */
+  invoice_number?: string;
+  invoice_date?: string;
+}
+type NumberAndDate = Pick<InvoiceChanges, 'invoice_number' | 'invoice_date'>;
+/* Whether an invoice, also a cancelled one, has this number; in capitals or not it is the same number. */
+const numberTaken = (db: Db) => async (n: string) => !!(await one('SELECT 1 FROM invoices WHERE lower(invoice_number) = lower($1)', [n], db));
+/* Q-77: not before the day the milestone was reached (it was not payable before), and not in the future. */
+function checkInvoiceDate(date: string, m: Pick<MilestoneRow, 'expected_date'>) {
+  const wrong = (message: string) => AppError.validation([{ field: 'body.invoice_date', message }]);
+  if (daysBetween(today(), date) > 0) throw wrong('The invoice date cannot be after today');
+  if (m.expected_date && daysBetween(m.expected_date, date) < 0) throw wrong(`The invoice date cannot be before ${displayDate(m.expected_date)}, the day this milestone was reached`);
 }
 const REFERENCES = ['client_id', 'client_po_number', 'client_po_date', 'engagement_order'] as const;
 const REFERENCE_NAME = { client_id: 'the client', client_po_number: 'the Batch-wise Order number', client_po_date: 'the date of the Batch-wise Order', engagement_order: 'the Engagement Order' } as const;
@@ -228,7 +241,7 @@ async function poReference(db: Db, b: BatchRow): Promise<PoReference | null> {
 const sacCodeOf = async (db: Db, courseId: string): Promise<string | null> =>
   (await one<{ sac_code: string | null }>('SELECT sac_code FROM courses WHERE id = $1', [courseId], db))?.sac_code ?? (await getSettings(db)).invoice_sac_code;
 
-const INVOICE_COLUMNS = (todayParam: string) => `i.id, i.invoice_number, i.invoice_date, i.due_date, i.status, i.batch_id, b.name AS batch_name,
+const INVOICE_COLUMNS = (todayParam: string) => `i.id, i.invoice_number, i.invoice_date, i.due_date, i.status, i.batch_id, b.name AS batch_name, b.external_code,
     b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, b.centre_id, ce.name AS centre_name, i.annexure_type_id, a.code AS annexure_code,
     a.name AS annexure_name, i.workflow, i.milestone_id, i.milestone_code, i.milestone_name, i.percentage::text, i.quantity,
     i.unit_price::text, i.supply_type, i.taxable_amount::text, i.cgst_amount::text, i.sgst_amount::text, i.igst_amount::text,
@@ -400,14 +413,18 @@ export async function issueIn(tx: Db, who: By, milestoneId: string, keys: string
   const po = await poReference(tx, b);
   const missing = referencesMissing(b.engagement_order || buyer.engagement_order, po);
   if (missing.length) throw AppError.validation(missing, 'The invoice needs its references before it is issued (Generate invoice asks for them)');
-  const date = today();
+  const date = changes?.invoice_date ?? today();
+  if (changes?.invoice_date) checkInvoiceDate(date, m);
   const dueDate = addDays(date, m.payment_terms_days ?? settings.payment_terms_days);
   const replaced = await one<{ id: string; invoice_number: string }>(
     "SELECT id, invoice_number FROM invoices WHERE milestone_id = $1 AND status = 'CANCELLED' ORDER BY cancelled_at DESC LIMIT 1",
     [m.id],
     tx,
   );
-  const number = await nextNumber(tx, 'INVOICE', settings.invoice_number_format, date, async (n) => !!(await one('SELECT 1 FROM invoices WHERE invoice_number = $1', [n], tx)));
+  const taken = numberTaken(tx);
+  const typed = changes?.invoice_number;
+  if (typed && (await taken(typed))) throw AppError.validation([{ field: 'body.invoice_number', message: `${typed} is already the number of another invoice` }]);
+  const number = typed ?? (await nextNumber(tx, 'INVOICE', settings.invoice_number_format, date, taken));
   if (number.length > INVOICE_NUMBER_MAX)
     throw AppError.state(`The next invoice number, ${number}, is longer than the ${INVOICE_NUMBER_MAX} characters GST allows. Shorten the invoice number format in the settings.`);
   const content = buildInvoiceContent({
@@ -462,7 +479,7 @@ export async function issueIn(tx: Db, who: By, milestoneId: string, keys: string
     entity: 'invoice',
     recordId: id,
     after: {
-      invoice_number: number, invoice_date: date, batch_id: b.id, milestone: m.code, workflow: snap.terms.annexure.workflow,
+      invoice_number: number, ...(typed ? { number_typed: true } : {}), invoice_date: date, batch_id: b.id, milestone: m.code, workflow: snap.terms.annexure.workflow,
       quantity: content.line.quantity, taxable: t.taxable, gst: t.gst, total: t.total, replaces: replaced?.invoice_number ?? null,
       sha256: saved.sha256,
     },
@@ -611,7 +628,7 @@ export const invoicesService = {
         can_generate: m.can_generate, blockers: m.blockers, not_eligible_reason: m.not_eligible_reason, needs_placement: placement,
         placement_threshold: m.placement_threshold,
       },
-      batch: { id: b.id, name: b.name, status: b.status, start_date: b.start_date, end_date: b.end_date, client_po_number: b.client_po_number },
+      batch: { id: b.id, name: b.name, external_code: b.external_code, status: b.status, start_date: b.start_date, end_date: b.end_date, client_po_number: b.client_po_number },
       references: await invoiceReferences(dbx, b),
       program: t.program,
       course: t.course,
@@ -680,6 +697,15 @@ export const invoicesService = {
     });
   },
 
+  /* The number and date the next invoice of this milestone would get, and the dates it may have. Nothing is counted or saved. */
+  async nextInvoice(milestoneId: string, on?: string) {
+    const m = await one<MilestoneRow>(`${MILESTONE} WHERE m.id = $1`, [milestoneId]);
+    if (!m) throw AppError.notFound('Milestone not found');
+    const date = on ?? today();
+    const db = database();
+    return { invoice_number: await peekNumber(db, 'INVOICE', (await getSettings(db)).invoice_number_format, date, numberTaken(db)), invoice_date: date, earliest: m.expected_date, latest: today() };
+  },
+
   /* ── Generate (PRD §21 step 8) ────────────────────────────────────────────────────────────────────────────────────── */
   /* `expectedTotal`: the total the user saw; if a quantity was changed since, nothing is issued and they are told. */
   async generate(who: By, milestoneId: string, expectedTotal?: string, changes?: InvoiceChanges, mayExceed = false) {
@@ -688,6 +714,7 @@ export const invoicesService = {
       return await transaction((tx) => issueIn(tx, who, milestoneId, keys, expectedTotal, changes, mayExceed));
     } catch (err) {
       for (const key of keys) await removeFile(key);
+      if (violated(err) === 'uq_invoices_number') throw AppError.duplicate('Another invoice has just taken this number. Nothing was issued: generate it again.');
       if (violated(err) === 'uq_invoices_issued') throw AppError.duplicate('An invoice is already issued for this milestone.');
       throw err;
     }
@@ -702,7 +729,7 @@ export const invoicesService = {
   },
 
   /* ── Regenerate: the fee of the batch was changed after the invoice was issued (project owner, 2026-12-29) ───────────── */
-  async regenerate(who: By, id: string, reason: string, expectedTotal: string) {
+  async regenerate(who: By, id: string, reason: string, expectedTotal: string, own: NumberAndDate = {}) {
     const keys: string[] = [];
     try {
       return await transaction(async (tx) => {
@@ -712,12 +739,13 @@ export const invoicesService = {
         if (inv.status === 'ISSUED' && !now) throw AppError.state(`Nothing to regenerate: ${inv.invoice_number} already has the present amount of its batch.`);
         await cancelIn(tx, who, id, reason);
         await tx.query('UPDATE batch_milestones SET snapshot_id = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [inv.milestone_id, now!.snapshot_id, who.id]);
-        const next = await issueIn(tx, who, inv.milestone_id, keys, expectedTotal);
+        const next = await issueIn(tx, who, inv.milestone_id, keys, expectedTotal, own);
         await logRegenerated(tx, who, id, next.id, reason);
         return next;
       });
     } catch (err) {
       for (const key of keys) await removeFile(key);
+      if (violated(err) === 'uq_invoices_number') throw AppError.duplicate('Another invoice has just taken this number. Nothing was changed: regenerate it again.');
       throw err;
     }
   },
@@ -730,7 +758,7 @@ export const invoicesService = {
       params.push(v);
       where.push(sql.replaceAll('?', `$${params.length}`));
     };
-    if (q.search) add('(lower(x.invoice_number) LIKE ? OR lower(x.batch_name) LIKE ? OR lower(coalesce(x.po_reference, \'\')) LIKE ?)', `%${q.search.toLowerCase()}%`);
+    if (q.search) add('(lower(x.invoice_number) LIKE ? OR lower(x.batch_name) LIKE ? OR lower(coalesce(x.external_code, \'\')) LIKE ? OR lower(coalesce(x.po_reference, \'\')) LIKE ?)', `%${q.search.toLowerCase()}%`);
     if (q.program_id) add('x.program_id = ?', q.program_id);
     if (q.course_id) add('x.course_id = ?', q.course_id);
     if (q.centre_id) add('x.centre_id = ?', q.centre_id);
@@ -776,6 +804,16 @@ export const invoicesService = {
       [inv.document_id],
     ))!;
     return { ...d, invoice_number: inv.invoice_number, stream: readFile(d.storage_key) };
+  },
+
+  /*
+   * The invoice as a Word file, made on request from what was stored when it was issued: so it says the same as the PDF, also for
+   * the invoices issued before. The PDF stays the invoice as issued; a Word file changed by somebody changes nothing here.
+   */
+  async word(id: string) {
+    const inv = await getInvoice(id);
+    const bytes = await renderTaxInvoiceDocx(inv.content, { logo: await logoOf(database(), inv.content.seller.logo_document_id) });
+    return { bytes, mime_type: DOCX_MIME, file_name: `${inv.invoice_number.replace(/[^A-Za-z0-9._-]+/g, '-')}.docx`, invoice_number: inv.invoice_number };
   },
 
   async history(id: string) {
