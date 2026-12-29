@@ -81,10 +81,13 @@ describe('the engagement order of one batch', () => {
     await t.db.query("UPDATE batches SET source = 'API', external_id = 'IPP-T-2', external_code = 'IPP-T-2', external_started_at = now() WHERE id = $1", [batchId]);
     const row = ((await t.as('super').get('/lobby?state=WAITING')).body.data as { id: string }[]).find((b) => b.id === batchId);
     expect(row).toMatchObject({ engagement_order: null, client_engagement_order: null, suggested_engagement_order: 'TEST/WO/02 dated 05/12/2026', suggested_from: 'LAST_BATCH' });
-    /* The batch form asks the same. */
-    expect((await t.as('super').get('/batches/engagement-order')).body.data).toEqual({ order: 'TEST/WO/02 dated 05/12/2026', from: 'LAST_BATCH' });
+    /* The batch form asks the same, and the last Batch-wise Order that has a date. */
+    const last = async () => (await t.db.query<{ number: string; date: string }>('SELECT client_po_number AS number, client_po_date AS date FROM batches WHERE client_po_number IS NOT NULL AND client_po_date IS NOT NULL ORDER BY updated_at DESC, id LIMIT 1')).rows[0] ?? null;
+    expect((await t.as('super').get('/batches/engagement-order')).body.data).toEqual({ order: 'TEST/WO/02 dated 05/12/2026', from: 'LAST_BATCH', batch_order: await last() });
     expect((await t.as('super').put(`/clients/${clientId}`, { ...CLIENT, engagement_order: 'TEST/WO/01 dated 01/12/2026' })).status).toBe(200);
-    expect((await t.as('super').get(`/batches/engagement-order?client_id=${clientId}`)).body.data).toEqual({ order: 'TEST/WO/01 dated 01/12/2026', from: 'CLIENT' });
+    expect((await t.as('super').get(`/batches/engagement-order?client_id=${clientId}`)).body.data).toEqual({ order: 'TEST/WO/01 dated 01/12/2026', from: 'CLIENT', batch_order: await last() });
+    await t.db.query("UPDATE batches SET client_po_number = 'TEST/BO/1', client_po_date = '2026-12-16', updated_at = now() + interval '1 minute' WHERE id = $1", [batchId]);
+    expect((await t.as('super').get('/batches/engagement-order')).body.data.batch_order).toEqual({ number: 'TEST/BO/1', date: '2026-12-16' });
     expect((await t.as('super').get('/batches/engagement-order?client_id=nope')).status).toBe(422);
   });
 });

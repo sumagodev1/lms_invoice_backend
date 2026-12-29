@@ -34,7 +34,7 @@ describe('the references of an invoice before it is issued', () => {
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { ...NO_REFERENCES, client_id: clientId });
     const m = await firstMilestone(batchId);
     const details = (await t.as('super').get(`/batch-milestones/${m}/details`)).body.data;
-    expect(details.references).toEqual({ client_id: clientId, client: { id: clientId, name: 'Test Client' }, engagement_order: null, client_engagement_order: null, client_po_number: null, client_po_date: null, purchase_order: null });
+    expect(details.references).toEqual({ client_id: clientId, client: { id: clientId, name: 'Test Client' }, engagement_order: null, client_engagement_order: null, client_po_number: null, client_po_date: null, purchase_order: null, suggested_batch_order: null });
     const r = await t.as('user').post(`/batch-milestones/${m}/invoices`, {});
     expect(r.status).toBe(422);
     expect(fields(r.body).sort()).toEqual(['body.client_po_date', 'body.client_po_number', 'body.engagement_order']);

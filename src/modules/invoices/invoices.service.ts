@@ -20,6 +20,7 @@ import { readBytes, readFile, removeFile, saveFile } from '../../lib/storage';
 import { PDF_MIME } from '../../pdf/kit';
 import { renderTaxInvoice } from '../../pdf/tax-invoice';
 import { endFromSql, studentsFromSql } from '../batches/source-system';
+import { suggestedBatchOrder } from '../batches/engagement';
 import { invoiceBuyer, invoiceSeller } from '../billing/billing.service';
 import { paymentsOf } from '../payments/payments.query';
 import { logoOf } from '../po/po-templates.service';
@@ -102,6 +103,8 @@ export async function invoiceReferences(db: Db, b: BatchRow) {
     client_po_number: b.client_po_number,
     client_po_date: b.client_po_date ?? null,
     purchase_order: po,
+    /* Filled in where the batch has neither, to keep or change. */
+    suggested_batch_order: b.client_po_number || po ? null : await suggestedBatchOrder(db),
   };
 }
 

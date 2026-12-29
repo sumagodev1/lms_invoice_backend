@@ -31,6 +31,19 @@ export function pickOrder(client: string | null, f: OrderFallbacks): { order: st
   return { order: null, from: null };
 }
 
+/*
+ * The Batch-wise Order (the client's order number and its date) filled in for a batch that has none: the last one entered on a
+ * batch, always both together. A person keeps or changes it, as above.
+ */
+export const suggestedBatchOrder = (db: Db) =>
+  one<{ number: string; date: string }>(
+    `SELECT client_po_number AS number, client_po_date AS date FROM batches
+     WHERE deleted_at IS NULL AND btrim(coalesce(client_po_number, '')) <> '' AND client_po_date IS NOT NULL
+     ORDER BY updated_at DESC, id LIMIT 1`,
+    [],
+    db,
+  );
+
 /* For a batch of this client (none = the default client). */
 export async function suggestedOrder(db: Db, clientId: string | null): Promise<{ order: string | null; from: OrderFrom | null }> {
   const client = await one<{ engagement_order: string | null }>(
