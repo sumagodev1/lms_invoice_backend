@@ -153,7 +153,7 @@ batchesApi.post(
     auth: 'user',
     can: 'batches.approve',
     summary:
-      'Approves a complete draft. Its financial workflow starts at once when the course has an active financial configuration and milestone set on the start date',
+      'Approves a complete draft; one from the API only once it is configured in Started Courses. Its financial workflow starts at once when the course has an active financial configuration and milestone set on the start date',
     params: idParams,
     notFound: 'Batch not found',
   },

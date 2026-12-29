@@ -77,6 +77,8 @@ interface BatchRow {
   external_id: string | null;
   field_sources: Record<string, string>;
   last_synced_at: Date | null;
+  /* When a person configured it in Started Courses (Q-65); only for a batch from the API. */
+  configured_at: Date | null;
   remarks: string | null;
   /* As the other system has them. */
   external_code: string | null;
@@ -100,7 +102,7 @@ interface BatchRow {
 const SELECT = `SELECT b.id, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, c.code AS course_code, b.name,
     b.batch_quantity, b.approved_quantity, b.start_date, b.end_date, b.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name,
     b.client_po_number, b.client_po_line_item, b.client_po_date, b.engagement_order, b.client_id, cl.name AS client_name, b.status, b.approved_at, ua.name AS approved_by_name, b.cancelled_at, b.cancel_reason, b.source, b.external_id,
-    b.field_sources, b.last_synced_at, b.remarks, b.external_code, b.external_course, b.external_started_at, b.external_ended_at,
+    b.field_sources, b.last_synced_at, b.configured_at, b.remarks, b.external_code, b.external_course, b.external_started_at, b.external_ended_at,
     b.centre_id, ce.code AS centre_code, ce.name AS centre_name, ce.district_name,
     ${studentsFromSql('b')} AS students_from, ${endFromSql('b')} AS end_from, ${centreFromSql('b')} AS centre_from,
     (SELECT count(*) FROM batch_sync_conflicts x WHERE x.batch_id = b.id AND x.status = 'OPEN')::int AS open_conflicts,
@@ -410,6 +412,8 @@ export const batchesService = {
       const b = await getBatchRow(id, tx);
       const gaps = missing(b);
       if (gaps.length) throw AppError.validation(gaps.map((g) => ({ message: `${g} is required before approval` })), 'The batch is incomplete');
+      /* Q-65: every batch from the API is asked for its own Annexure and fee; approving it would take those of its course unasked. */
+      if (b.source === 'API' && !b.configured_at) throw AppError.state('This batch is not configured yet. Configure it in Started Courses.');
       const errors: { field: string; message: string }[] = [];
       await checkRefs(tx, { program_id: b.program_id!, course_id: b.course_id!, annexure_type_id: b.annexure_type_id! }, errors);
       if (errors.length) throw AppError.validation(errors);

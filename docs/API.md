@@ -97,7 +97,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/batches/:id` | `batches.view` | One batch: its terms, milestones and open API differences |
 | POST | `/batches` | `batches.create` | Creates a batch by hand (manual fallback when the API is not available); it starts as a draft |
 | PATCH | `/batches/:id` | `batches.edit` | Changes a batch. After approval only the name, centre, approved candidates, dates, client, client PO number / line item and remarks can change, with a reason; once its invoicing is configured also the Annexure, while no invoice is issued (needs financial_config.activate), with the fee its course has under it |
-| POST | `/batches/:id/approve` | `batches.approve` | Approves a complete draft. Its financial workflow starts at once when the course has an active financial configuration and milestone set on the start date |
+| POST | `/batches/:id/approve` | `batches.approve` | Approves a complete draft; one from the API only once it is configured in Started Courses. Its financial workflow starts at once when the course has an active financial configuration and milestone set on the start date |
 | POST | `/batches/:id/cancel` | `batches.cancel` | Cancels a batch, with a reason; it stays in the history |
 | DELETE | `/batches/:id` | `batches.delete` | Deletes a draft batch (an approved batch is cancelled instead) |
 | POST | `/batches/:id/initialize` | `batches.approve` | Starts the financial workflow of an approved batch whose configurations were missing at approval |

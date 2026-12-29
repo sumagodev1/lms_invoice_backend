@@ -178,6 +178,12 @@ describe('synchronization', () => {
     const b = await batchByExternal('EXT-1');
     const course = await t.db.query<{ id: string }>("SELECT id FROM courses WHERE code = 'SYNC1'");
     await makeFinancialConfig(t, course.rows[0]!.id, 'ANNEXURE_1');
+    const early = await t.as('admin').post(`/batches/${b.id}/approve`);
+    expect(early.status).toBe(409);
+    expect(early.body.message).toBe('This batch is not configured yet. Configure it in Started Courses.');
+    expect((await t.as('admin').get(`/batches/${b.id}`)).body.data).toMatchObject({ status: 'DRAFT', configured_at: null, snapshot: null });
+    expect((await t.as('super').post(`/lobby/${b.id}/configure`, {})).status).toBe(200);
+    /* The connection does not start batches by itself: once configured, a person approves it. */
     expect((await t.as('admin').post(`/batches/${b.id}/approve`)).status).toBe(200);
     answer = { status: 200, body: { data: { items: [record({ qty: 40, dates: { start: '04/01/2027', end: '15/04/2027' } })] } } };
     const r = await sync();

@@ -77,7 +77,7 @@ describe('the end-to-end workflow (PRD §21)', () => {
     await must(t.as('admin').patch(`/batches/${batchId}`, { remarks: 'Checked against the batch register', engagement_order: 'TEST/WO/01 dated 01/12/2026' }));
   });
 
-  it('3–4: approval makes the milestones; the PO comes from the active template', async () => {
+  it('3–4: configured and approved, it gets its milestones; the PO comes from the active template', async () => {
     await must(t.as('super').put('/company', { name: 'Test Vendor Pvt Ltd', address: '1 Test Road, Pune', state: 'Maharashtra', state_code: '27' }));
     await must(t.as('super').post('/clients', { name: 'Test Client', billing_address: '2 Test Street, Mumbai', state: 'Maharashtra', state_code: '27' }));
     const template = (await must(
@@ -85,6 +85,7 @@ describe('the end-to-end workflow (PRD §21)', () => {
     )) as Json & { versions: { id: string }[] };
     templateId = template.id;
     await must(t.as('super').post(`/po-template-versions/${template.versions[0]!.id}/activate`, {}));
+    await must(t.as('super').post(`/lobby/${batchId}/configure`, {}));
     await must(t.as('super').post(`/batches/${batchId}/approve`));
     expect((await milestonesOf(t, batchId)).map((m) => `${m.code} ${m.percentage}`)).toEqual(['M1 50.00', 'M2 40.00', 'M3 10.00']);
     const po = await must(t.as('user').post(`/batches/${batchId}/purchase-orders`));

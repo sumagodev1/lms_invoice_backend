@@ -69,6 +69,7 @@ describe('the engagement order of one batch', () => {
     const own = await t.as('super').patch(`/batches/${batchId}`, { engagement_order: 'TEST/WO/02 dated 05/12/2026' });
     expect(own.status, JSON.stringify(own.body)).toBe(200);
     expect(await row()).toMatchObject({ engagement_order: 'TEST/WO/02 dated 05/12/2026' });
+    expect((await t.as('super').post(`/lobby/${batchId}/configure`, {})).status).toBe(200);
     expect((await t.as('super').post(`/batches/${batchId}/approve`)).status).toBe(200);
     const c = await issue(batchId);
     expect(c.buyer.engagement_order).toBe('TEST/WO/02 dated 05/12/2026');
