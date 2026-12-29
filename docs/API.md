@@ -167,6 +167,7 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | GET | `/invoices/:id/download` | `invoices.download` | The Tax Invoice PDF exactly as it was issued |
 | GET | `/invoices/:id/logo` | `invoices.view` | The logo printed on an invoice, as it was when it was issued |
 | POST | `/invoices/:id/cancel` | `invoices.cancel` | Cancels an invoice with a reason (kept with its number and PDF); the milestone can then be invoiced again (a replacement) |
+| POST | `/invoices/:id/regenerate` | `invoices.cancel` | Issues an invoice again on the present terms of its batch (its fee was changed after it was issued), with a reason: it is cancelled and a new one with a new number replaces it, all or nothing, with the old and new amounts in the log. Refused while a payment is recorded on it, or when nothing changed (also needs invoices.generate) |
 | GET | `/invoices/:id/history` | `invoices.view_history` | What happened to an invoice: issue, cancellation, payments, quantity changes |
 
 ## Payments

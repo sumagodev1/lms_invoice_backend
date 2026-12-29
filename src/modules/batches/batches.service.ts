@@ -3,7 +3,7 @@ import { workflowOf } from '../../domain/invoicing';
 import { needsPlacement } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
 import { checkFee, type FeeInput } from '../config/financial.service';
-import { cancelIn, issueIn, refreshCounts } from '../invoices/invoices.service';
+import { cancelIn, issueIn, logRegenerated, refreshCounts } from '../invoices/invoices.service';
 import { receivedSql } from '../invoices/received';
 import { annexureOfCourse } from './start';
 import { centreFromSql, endFromSql, studentsFromSql } from './source-system';
@@ -473,7 +473,7 @@ export const batchesService = {
       if (!b.snapshot_revision) throw AppError.state('The invoicing of this batch is not configured yet. Configure it in Started Courses.');
       const annexure = annexure_type_id ?? b.annexure_type_id!;
       const cancelled: string[] = [];
-      const again: string[] = [];
+      const again: { id: string; milestone_id: string }[] = [];
       const listed = cancel_invoices ?? reissue_invoices;
       if (listed) {
         if (cancel_invoices && annexure === b.annexure_type_id) throw AppError.validation([{ field: 'body.cancel_invoices', message: 'Invoices are cancelled here only for another Annexure' }]);
@@ -488,7 +488,7 @@ export const batchesService = {
         for (const i of issued) {
           await cancelIn(tx, who, i.id, reason);
           cancelled.push(i.invoice_number);
-          if (reissue_invoices) again.push(i.milestone_id);
+          if (reissue_invoices) again.push(i);
         }
       }
       /* The engagement order alone leaves the terms, unless an invoice issued again was still on earlier ones. */
@@ -500,7 +500,7 @@ export const batchesService = {
           terms = Boolean(
             await one(
               'SELECT 1 FROM batch_milestones m JOIN batch_financial_snapshots s ON s.id = m.snapshot_id WHERE m.id = ANY($1::uuid[]) AND s.revision < (SELECT max(revision) FROM batch_financial_snapshots WHERE batch_id = $2)',
-              [again, id],
+              [again.map((i) => i.milestone_id), id],
               tx,
             ),
           );
@@ -519,7 +519,7 @@ export const batchesService = {
         const r = await reviseTerms(tx, id, who, reason, fee ? { ...fee, bid_reference: fee.bid_reference ?? null } : course_fee ? 'COURSE' : undefined, cancelled);
         if ('problem' in r) throw AppError.state(PROBLEM_TEXT[r.problem]);
       }
-      for (const milestone of again) await issueIn(tx, who, milestone, keys);
+      for (const i of again) await logRegenerated(tx, who, i.id, (await issueIn(tx, who, i.milestone_id, keys)).id, reason);
       return getBatch(id, tx);
     }).catch(async (err) => {
       for (const key of keys) await removeFile(key);
@@ -534,6 +534,7 @@ export const batchesService = {
           OR (entity = 'batch_milestone' AND record_id IN (SELECT id::text FROM batch_milestones WHERE batch_id = $1::uuid))
           OR (entity = 'verification' AND record_id IN (SELECT id::text FROM milestone_verifications WHERE batch_id = $1::uuid))
           OR (entity = 'batch_conflict' AND record_id IN (SELECT id::text FROM batch_sync_conflicts WHERE batch_id = $1::uuid))
+          OR (entity = 'invoice' AND record_id IN (SELECT id::text FROM invoices WHERE batch_id = $1::uuid))
           OR (entity = 'purchase_order' AND record_id IN (SELECT id::text FROM purchase_orders WHERE batch_id = $1::uuid)))
          AND ${CHANGES_ONLY}
        ORDER BY created_at DESC, id DESC LIMIT 500`,

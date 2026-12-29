@@ -344,6 +344,49 @@ describe('changing a batch that is already configured', () => {
     expect(await all()).toHaveLength(4);
   });
 
+  it('regenerates one invoice after the fee was changed, and logs both numbers and amounts', async () => {
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
+    const first = await invoiceFirst(batchId);
+    const again = (id: string, expected_total: string, who: 'super' | 'user' = 'super') => t.as(who).post(`/invoices/${id}/regenerate`, { reason: 'Fee was corrected', expected_total });
+    const offered = async (id: string) => (await t.as('super').get(`/invoices/${id}`)).body.data.regenerate as { total: string; previous_fee: string; fee_per_student: string } | null;
+    expect(await offered(first.id)).toBeNull();
+    expect((await again(first.id, '177000.00')).status).toBe(409);
+    expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
+    expect(await offered(first.id)).toMatchObject({ previous_fee: '10000.00', fee_per_student: '12000.00', total: '212400.00' });
+    const cell = ((await t.as('super').get('/invoicing/batches?limit=100')).body.data as { id: string; milestones: { regenerate: object | null }[] }[]).find((b) => b.id === batchId)!.milestones;
+    expect(cell[0]!.regenerate).toMatchObject({ total: '212400.00' });
+    expect(cell[1]!.regenerate).toBeNull();
+
+    /* Another total than shown, or a user who may not: nothing happens. */
+    expect((await again(first.id, '212400.01')).status).toBe(409);
+    expect((await again(first.id, '212400.00', 'user')).status).toBe(403);
+    expect((await t.as('super').get(`/invoices/${first.id}`)).body.data.status).toBe('ISSUED');
+
+    const r = await again(first.id, '212400.00');
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const next = r.body.data as { id: string; invoice_number: string };
+    expect(r.body.data).toMatchObject({ status: 'ISSUED', total_amount: '212400.00', replaces_invoice_id: first.id });
+    expect((await t.as('super').get(`/invoices/${first.id}`)).body.data).toMatchObject({ status: 'CANCELLED', cancel_reason: 'Fee was corrected', total_amount: '177000.00' });
+    expect(await offered(next.id)).toBeNull();
+    expect((await again(first.id, '212400.00')).status).toBe(409);
+
+    /* The one row is in the history of both invoices and of the batch. */
+    const row = {
+      action: 'invoice.regenerate', reason: 'Fee was corrected',
+      before: { invoice_number: first.invoice_number, fee_per_student: '10000.00', total_amount: '177000.00' },
+      after: { invoice_number: next.invoice_number, fee_per_student: '12000.00', total_amount: '212400.00' },
+    };
+    for (const id of [first.id, next.id]) expect((await t.as('super').get(`/invoices/${id}/history`)).body.data.changes).toContainEqual(expect.objectContaining({ ...row, before: expect.objectContaining(row.before), after: expect.objectContaining(row.after) }));
+    const log = (await t.as('super').get(`/batches/${batchId}/history`)).body.data as { action: string }[];
+    expect(log.map((l) => l.action).filter((a) => a.startsWith('invoice.'))).toEqual(['invoice.regenerate', 'invoice.generate', 'invoice.cancel', 'invoice.generate']);
+
+    /* Not while a payment is recorded. */
+    expect((await change(batchId, { fee: fee('13000.00') })).status).toBe(200);
+    expect((await t.as('super').post(`/invoices/${next.id}/payments`, { amount: '1000.00', payment_date: '2027-01-05', payment_mode: 'NEFT', transaction_reference: 'TEST-3' })).status).toBe(201);
+    expect((await again(next.id, '230100.00')).status).toBe(409);
+    expect((await t.as('super').get(`/invoices/${next.id}`)).body.data.status).toBe('ISSUED');
+  });
+
   it('keeps the whole at 100% when payment terms change after an invoice', async () => {
     const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
     await invoiceFirst(batchId);

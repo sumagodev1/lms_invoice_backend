@@ -468,6 +468,51 @@ export async function issueIn(tx: Db, who: By, milestoneId: string, keys: string
   return getInvoice(id, tx);
 }
 
+/*
+ * Issued invoices whose batch has other terms now than they were issued on (its fee was changed since), with what they would be
+ * issued at: by milestone id. A milestone keeps its share; the student count is the one a new invoice would take.
+ */
+async function regenerationsOf(db: Db, milestoneIds: string[]) {
+  const out = new Map<string, { snapshot_id: string; previous_fee: string; fee_per_student: string; previous_quantity: number; quantity: number; taxable: string; gst: string; total: string }>();
+  if (!milestoneIds.length) return out;
+  const old = await rows<{ id: string; batch_id: string; snapshot_id: string; terms: Terms; previous_fee: string; quantity: number; total: string }>(
+    `SELECT m.id, m.batch_id, s.id AS snapshot_id, s.terms, was.terms->'financial'->>'fee_per_student' AS previous_fee, i.quantity, i.total_amount::text AS total
+     FROM batch_milestones m
+     JOIN batches b ON b.id = m.batch_id AND b.status = 'APPROVED'
+     JOIN invoices i ON i.milestone_id = m.id AND i.status = 'ISSUED'
+     JOIN batch_financial_snapshots was ON was.id = i.snapshot_id
+     JOIN LATERAL (SELECT id, terms, annexure_type_id FROM batch_financial_snapshots WHERE batch_id = m.batch_id ORDER BY revision DESC LIMIT 1) s
+       ON s.id <> i.snapshot_id AND s.annexure_type_id = i.annexure_type_id
+     WHERE m.id = ANY($1::uuid[])`,
+    [milestoneIds],
+    db,
+  );
+  for (const o of old) {
+    const m = (await one<MilestoneRow>(`${MILESTONE} WHERE m.id = $1`, [o.id], db))!;
+    const b = await batchOf(db, o.batch_id);
+    const quantity = m.invoice_quantity_source === 'DEFAULT' ? quantityLimit(b) || m.invoice_quantity : m.invoice_quantity;
+    const { taxable, gst, total } = await amountsAt(db, m, b, o.terms, quantity);
+    if (dec(total).equals(o.total)) continue;
+    out.set(o.id, { snapshot_id: o.snapshot_id, previous_fee: o.previous_fee, fee_per_student: o.terms.financial.fee_per_student, previous_quantity: o.quantity, quantity, taxable, gst, total });
+  }
+  return out;
+}
+
+/* One row in the log for an invoice issued again: both numbers, with the fee, students and amounts before and after. */
+export async function logRegenerated(tx: Db, who: By, oldId: string, newId: string, reason: string) {
+  const [before, after] = await Promise.all(
+    [oldId, newId].map((id) =>
+      one<Record<string, unknown>>(
+        `SELECT i.invoice_number, s.terms->'financial'->>'fee_per_student' AS fee_per_student, i.quantity, i.taxable_amount::text, i.gst_amount::text, i.total_amount::text
+         FROM invoices i JOIN batch_financial_snapshots s ON s.id = i.snapshot_id WHERE i.id = $1`,
+        [id],
+        tx,
+      ),
+    ),
+  );
+  await audit(tx, who, { action: 'invoice.regenerate', entity: 'invoice', recordId: newId, reason, before: before!, after: after! });
+}
+
 export const invoicesService = {
   /*
    * The course-wise invoicing grid (PRD §8): a row per batch of a course, with its milestones as configured. A milestone without an
@@ -523,8 +568,9 @@ export const invoicesService = {
       params,
     );
     const amounts = await amountsOf(data.flatMap((b) => b.milestones.filter((m) => !m.invoice).map((m) => m.id)));
+    const again = await regenerationsOf(database(), data.flatMap((b) => b.milestones.filter((m) => m.invoice).map((m) => m.id)));
     return {
-      data: data.map((b) => ({ ...b, quantity_limit: quantityLimit(b), milestones: b.milestones.map((m) => ({ ...m, amounts: amounts.get(m.id) ?? null })) })),
+      data: data.map((b) => ({ ...b, quantity_limit: quantityLimit(b), milestones: b.milestones.map((m) => ({ ...m, amounts: amounts.get(m.id) ?? null, regenerate: again.get(m.id) ?? null })) })),
       meta: { ...pageMeta(q.page, q.limit, total), max_milestones: Math.max(0, ...data.map((d) => d.milestones.length)), totals },
     };
   },
@@ -583,6 +629,8 @@ export const invoicesService = {
         ? (await one<{ sac_code: string | null }>("SELECT content->>'sac_code' AS sac_code FROM invoices WHERE id = $1", [active.id], dbx))!.sac_code
         : await sacCodeOf(dbx, t.course.id),
       invoice: active,
+      /* What it would be issued again at, when the fee of the batch was changed after it; else null. */
+      regenerate: active ? ((await regenerationsOf(dbx, [m.id])).get(m.id) ?? null) : null,
       payments: active ? await paymentsOf(dbx, active.id) : [],
       invoices,
       approvals,
@@ -650,6 +698,27 @@ export const invoicesService = {
     });
   },
 
+  /* ── Regenerate: the fee of the batch was changed after the invoice was issued (project owner, 2026-12-29) ───────────── */
+  async regenerate(who: By, id: string, reason: string, expectedTotal: string) {
+    const keys: string[] = [];
+    try {
+      return await transaction(async (tx) => {
+        await lockBatchOf(tx, 'invoices', id);
+        const inv = await getInvoice(id, tx);
+        const now = inv.status === 'ISSUED' ? (await regenerationsOf(tx, [inv.milestone_id])).get(inv.milestone_id) : null;
+        if (inv.status === 'ISSUED' && !now) throw AppError.state(`Nothing to regenerate: ${inv.invoice_number} already has the present amount of its batch.`);
+        await cancelIn(tx, who, id, reason);
+        await tx.query('UPDATE batch_milestones SET snapshot_id = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [inv.milestone_id, now!.snapshot_id, who.id]);
+        const next = await issueIn(tx, who, inv.milestone_id, keys, expectedTotal);
+        await logRegenerated(tx, who, id, next.id, reason);
+        return next;
+      });
+    } catch (err) {
+      for (const key of keys) await removeFile(key);
+      throw err;
+    }
+  },
+
   /* ── Invoice history (PRD §21) ────────────────────────────────────────────────────────────────────────────────────── */
   async list(q: InvoiceQuery) {
     const where: string[] = [];
@@ -682,7 +751,10 @@ export const invoicesService = {
     return { data, meta: { ...pageMeta(q.page, q.limit, totals.n), totals: { total: totals.total, received: totals.received, outstanding: totals.outstanding } } };
   },
 
-  get: (id: string) => getInvoice(id),
+  async get(id: string) {
+    const inv = await getInvoice(id);
+    return { ...inv, regenerate: inv.status === 'ISSUED' ? ((await regenerationsOf(database(), [inv.milestone_id])).get(inv.milestone_id) ?? null) : null };
+  },
 
   /* The logo its PDF was printed with; a new one of the company does not change an issued invoice. */
   async logo(id: string) {
@@ -708,6 +780,7 @@ export const invoicesService = {
     const log = await rows(
       `SELECT id, action, entity, record_id, before, after, reason, user_name, created_at FROM audit_logs
        WHERE ((entity = 'invoice' AND record_id = $1)
+          OR (action = 'invoice.regenerate' AND record_id IN (SELECT id::text FROM invoices WHERE replaces_invoice_id = $1::uuid))
           OR (entity = 'payment' AND record_id IN (SELECT id::text FROM invoice_payments WHERE invoice_id = $1::uuid)))
          AND ${CHANGES_ONLY}
        ORDER BY created_at DESC, id DESC LIMIT 500`,

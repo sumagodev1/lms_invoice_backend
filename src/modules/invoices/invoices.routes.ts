@@ -199,6 +199,24 @@ invoicesApi.post(
   async (c) => ok(c.res, await invoicesService.cancel(by(c), c.params.id, c.body.reason), 'Invoice cancelled'),
 );
 
+invoicesApi.post(
+  '/invoices/:id/regenerate',
+  {
+    auth: 'user',
+    can: 'invoices.cancel',
+    summary: 'Issues an invoice again on the present terms of its batch (its fee was changed after it was issued), with a reason: it is cancelled and a new one with a new number replaces it, all or nothing, with the old and new amounts in the log. Refused while a payment is recorded on it, or when nothing changed (also needs invoices.generate)',
+    status: 201,
+    params: idParams,
+    notFound: 'Invoice not found',
+    /* expected_total: the new total the user was shown; refused (409) when it is no longer that. */
+    body: z.object({ reason, expected_total: z.string().regex(/^\d{1,12}\.\d{2}$/, 'An amount like 12500.00') }).strict(),
+  },
+  async (c) => {
+    if (!can(userOf(c.res), 'invoices.generate')) throw AppError.forbidden();
+    created(c.res, await invoicesService.regenerate(by(c), c.params.id, c.body.reason, c.body.expected_total), 'Invoice regenerated');
+  },
+);
+
 invoicesApi.get(
   '/invoices/:id/history',
   { auth: 'user', can: 'invoices.view_history', summary: 'What happened to an invoice: issue, cancellation, payments, quantity changes', params: idParams, notFound: 'Invoice not found' },
