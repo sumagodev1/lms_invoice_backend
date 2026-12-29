@@ -1,10 +1,13 @@
-import { database, one, rows, transaction } from '../../db/database';
+import Decimal from 'decimal.js';
+import { database, json, one, rows, transaction } from '../../db/database';
+import type { OwnFee } from '../../domain/milestones/engine';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
 import { clientOrderSql, orderFallbacks, pickOrder, type OrderFrom } from './engagement';
 import { violated } from '../../http/middleware';
 import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
+import { checkFee, checkMilestoneSet, type FeeInput } from '../config/financial.service';
 import { needsOf, WAITING_COLUMNS, type Need, type WaitingBatch } from './start';
 
 /*
@@ -85,6 +88,8 @@ const suggest = (b: WaitingBatch) =>
      ORDER BY created_at LIMIT 5`,
     [b.program_id, b.external_course?.name ?? '', b.external_course?.code ?? ''],
   );
+
+const number = (v: string | number | null | undefined) => (v == null ? null : new Decimal(v).toFixed(2));
 
 export const lobbyService = {
   /* Those that wait come first, the one that started first on top; then the configured ones, the latest on top. */
@@ -192,21 +197,51 @@ export const lobbyService = {
   },
 
   /*
-   * Q-65: a person configures this started batch: its Annexure, fee and engagement order (saved before) are confirmed for it
-   * alone. It then goes on by itself like any other (modules/batches/start.ts); the batches of its course wait for their own.
+   * Q-65: a person configures this started batch: its Annexure and fee, asked for every batch, and its engagement order (saved
+   * before). A fee other than the one of its course under that Annexure is kept for this batch alone (configured_fee) until it starts. It then goes on by itself like any other (modules/batches/start.ts); the batches of its course wait for their own.
    */
-  async configure(who: By, id: string) {
+  async configure(who: By, id: string, { annexure_type_id, fee }: { annexure_type_id?: string; fee?: FeeInput & { milestone_config_set_id: string | null } } = {}) {
     return transaction(async (tx) => {
-      const b = await one<{ name: string | null; status: string; source: string; configured_at: Date | null }>(
-        'SELECT name, status, source, configured_at FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+      const b = await one<{ name: string | null; status: string; source: string; configured_at: Date | null; course_id: string | null; start_date: string | null; annexure_type_id: string | null }>(
+        'SELECT name, status, source, configured_at, course_id, start_date, annexure_type_id FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
         [id],
         tx,
       );
       if (!b) throw AppError.notFound('Batch not found');
       if (b.status !== 'DRAFT' || b.source !== 'API') throw AppError.state('Only a started batch that waits for its approval is configured here.');
       if (!b.configured_at) {
-        await tx.query('UPDATE batches SET configured_at = now(), configured_by = $2, updated_at = now(), updated_by = $2 WHERE id = $1', [id, who.id]);
-        await audit(tx, who, { action: 'batch.configure', entity: 'batch', recordId: id, before: { configured_at: null }, after: { configured: true }, reason: 'Configured in Started Courses' });
+        const annexure = annexure_type_id ?? b.annexure_type_id;
+        if (annexure_type_id && annexure_type_id !== b.annexure_type_id) {
+          if (!(await one('SELECT 1 FROM annexure_types WHERE id = $1 AND is_active', [annexure_type_id], tx))) throw AppError.validation([{ field: 'body.annexure_type_id', message: 'Choose an Annexure that is in use' }]);
+          await tx.query(`UPDATE batches SET annexure_type_id = $2, field_sources = field_sources || '{"annexure_type_id": "MANUAL"}'::jsonb WHERE id = $1`, [id, annexure_type_id]);
+        }
+        let own: OwnFee | null = null;
+        if (fee) {
+          if (!b.course_id || !b.start_date) throw AppError.state('The course and the start date of this batch are needed first.');
+          checkFee(fee, b.start_date);
+          if (fee.milestone_config_set_id) await checkMilestoneSet(tx, b.course_id, annexure!, fee.milestone_config_set_id);
+          const entered = { ...fee, fee_per_student: number(fee.fee_per_student)!, gst_rate: number(fee.gst_rate)!, billing_units: number(fee.billing_units), bid_reference: fee.bid_reference ?? null };
+          const ofCourse = await one<{ fee_per_student: string; fee_includes_gst: boolean; pricing_method: string; billing_units: string | null; tax_treatment: string; gst_rate: string; milestone_config_set_id: string | null }>(
+            `SELECT fee_per_student, fee_includes_gst, pricing_method, billing_units, tax_treatment, gst_rate, milestone_config_set_id FROM course_financial_configs
+             WHERE course_id = $1 AND annexure_type_id = $2 AND status = 'ACTIVE' AND effective_from <= $3::date AND (effective_to IS NULL OR effective_to >= $3::date)
+             ORDER BY effective_from DESC LIMIT 1`,
+            [b.course_id, annexure, b.start_date],
+            tx,
+          );
+          const same =
+            ofCourse &&
+            number(ofCourse.fee_per_student) === entered.fee_per_student && ofCourse.fee_includes_gst === entered.fee_includes_gst && ofCourse.pricing_method === entered.pricing_method &&
+            number(ofCourse.billing_units) === entered.billing_units && ofCourse.tax_treatment === entered.tax_treatment && number(ofCourse.gst_rate) === entered.gst_rate &&
+            ofCourse.milestone_config_set_id === entered.milestone_config_set_id;
+          if (!same) own = entered;
+        }
+        await tx.query('UPDATE batches SET configured_at = now(), configured_by = $2, configured_fee = $3::jsonb, updated_at = now(), updated_by = $2 WHERE id = $1', [id, who.id, own && json(own)]);
+        await audit(tx, who, {
+          action: 'batch.configure', entity: 'batch', recordId: id,
+          before: { configured_at: null, ...(annexure !== b.annexure_type_id ? { annexure_type_id: b.annexure_type_id } : {}) },
+          after: { configured: true, ...(annexure !== b.annexure_type_id ? { annexure_type_id: annexure } : {}), ...(own ? { fee_for_this_batch_only: true, ...own } : {}) },
+          reason: 'Configured in Started Courses',
+        });
       }
       return { name: b.name };
     });

@@ -4,6 +4,7 @@ import { can, userOf } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { ok } from '../../http/respond';
 import { idParams, optionalText, paging, text, uuid } from '../../http/schemas';
+import { oneBatchFee } from './batches.routes';
 import { lobbyService } from './lobby.service';
 import { followUp } from './start';
 
@@ -58,13 +59,17 @@ lobbyApi.post(
   {
     auth: 'user',
     can: 'financial_config.configure',
-    summary: 'Configures this started batch alone (OPEN_QUESTIONS Q-65): the Annexure and fee of its course, saved before, apply to it, and it starts as soon as nothing else is missing',
+    summary: 'Configures this started batch alone (OPEN_QUESTIONS Q-65): to its Annexure and fee (with the payment terms chosen, else those that usually apply). A fee other than that of its course under that Annexure is of this batch alone, and needs financial_config.activate; without a fee it takes the one of its course. It starts as soon as nothing else is missing',
     params: idParams,
     notFound: 'Batch not found',
-    body: z.object({}).strict(),
+    body: z
+      .object({ annexure_type_id: uuid.optional(), fee: oneBatchFee.extend({ pricing_method: z.enum(['PER_CANDIDATE', 'PER_MONTH', 'PER_DAY']).default('PER_CANDIDATE'), milestone_config_set_id: uuid.nullable().default(null) }).optional() })
+      .strict()
+      .refine((b) => !b.fee || b.annexure_type_id, { path: ['annexure_type_id'], message: 'Choose the Annexure' }),
   },
   async (c) => {
-    const r = await lobbyService.configure(by(c), c.params.id);
+    if (c.body.fee && !can(userOf(c.res), 'financial_config.activate')) throw AppError.forbidden();
+    const r = await lobbyService.configure(by(c), c.params.id, c.body);
     await followUp(by(c));
     const s = await lobbyService.standing(c.params.id);
     const name = r.name ?? 'The batch';

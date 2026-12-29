@@ -1,5 +1,5 @@
 import { database, one, rows, type Db } from '../../db/database';
-import { initializeFinancialWorkflow, PROBLEM_TEXT, resolveTerms } from '../../domain/milestones/engine';
+import { initializeFinancialWorkflow, PROBLEM_TEXT, resolveTerms, type OwnFee } from '../../domain/milestones/engine';
 import type { By } from '../../http/api';
 import { audit } from '../../lib/audit';
 import { displayDate } from '../../lib/format';
@@ -56,9 +56,10 @@ export interface WaitingBatch {
   students_from: string | null;
   source: string;
   configured_at: Date | string | null;
+  configured_fee: OwnFee | null;
 }
 export const WAITING_COLUMNS = `b.id, b.status, b.program_id, b.course_id, b.name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
-  b.annexure_type_id, b.external_course, ${studentsFromSql('b')} AS students_from, b.source, b.configured_at`;
+  b.annexure_type_id, b.external_course, ${studentsFromSql('b')} AS students_from, b.source, b.configured_at, b.configured_fee`;
 
 export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
   const out: Need[] = [];
@@ -86,15 +87,15 @@ export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
       out.push({ code: 'FEE', text: `The fee of this course is not in force on ${displayDate(b.start_date)}, the start date of the batch` });
     else if (all.length > 1) out.push({ code: 'ANNEXURE_CHOICE', text: 'This course has more than one Annexure: choose the one of this batch' });
   } else if (b.start_date) {
-    const r = await resolveTerms(db, { ...b, status: 'APPROVED' });
+    const r = await resolveTerms(db, { ...b, status: 'APPROVED' }, b.configured_fee);
     const on = `${displayDate(b.start_date)}, the start date of the batch`;
     if ('problem' in r && r.problem === 'NO_FINANCIAL_CONFIG') out.push({ code: 'FEE', text: `The course has no fee under the Annexure of this batch on ${on}` });
     else if ('problem' in r && r.problem === 'NO_MILESTONE_CONFIG') out.push({ code: 'MILESTONES', text: `The payment terms of the Annexure are not in force on ${on}: let them apply from that day or earlier` });
     else if ('problem' in r && r.problem !== 'NOT_APPROVED') out.push({ code: 'MILESTONES', text: PROBLEM_TEXT[r.problem] });
   }
-  /* Q-65: a started batch is configured on its own, by a person, also when its course has a fee (which is then filled in). */
+  /* Q-65: a started batch is configured on its own, by a person, also when its course has a fee: its Annexure and fee are asked for every time. */
   if (b.status === 'DRAFT' && b.source === 'API' && !b.configured_at && !out.some((n) => n.code === 'ANNEXURE' || n.code === 'FEE'))
-    out.push({ code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' });
+    out.push({ code: 'CONFIGURE', text: 'Configure this batch: its Annexure and fee' });
   /* Never invoiced on the places of the batch while the system that keeps the students has not said how many there are. */
   if (b.students_from && !(b.approved_quantity && b.approved_quantity > 0)) out.push({ code: 'STUDENTS', text: `${b.students_from} has not given the number of students yet` });
   if (await one("SELECT 1 FROM batch_sync_conflicts WHERE batch_id = $1 AND status = 'OPEN'", [b.id], db))

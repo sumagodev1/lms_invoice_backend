@@ -196,6 +196,12 @@ async function deactivateIn(tx: Db, who: By, id: string, reason: string) {
   return getFinancial(id, tx);
 }
 
+/* The payment terms chosen for one batch: of its Annexure, for its course, and in use. */
+export async function checkMilestoneSet(db: Db, courseId: string, annexureId: string, setId: string) {
+  await checkRefs(db, courseId, annexureId, setId);
+  if (!(await one("SELECT 1 FROM milestone_config_sets WHERE id = $1 AND status = 'ACTIVE'", [setId], db))) throw AppError.state('The chosen milestone configuration is not active.');
+}
+
 export type FeeInput = Pick<FinancialInput, 'fee_per_student' | 'fee_includes_gst' | 'tax_treatment' | 'gst_rate' | 'bid_reference'> & Partial<Pick<FinancialInput, 'pricing_method' | 'billing_units'>>;
 
 /* A fee of one batch alone is held to the same rules as one of a course, those of the table included. */

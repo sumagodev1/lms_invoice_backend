@@ -63,7 +63,7 @@ const configure = async (id: string) => {
   expect(r.status, JSON.stringify(r.body)).toBe(200);
   return r.body.message as string;
 };
-const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' };
+const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: its Annexure and fee' };
 
 it('is read without a warning: both batches wait for their configuration, with centre, dates and students', async () => {
   expect(await sync()).toMatchObject({ status: 'SUCCESS', created: 2, skipped: 0, errors: [] });

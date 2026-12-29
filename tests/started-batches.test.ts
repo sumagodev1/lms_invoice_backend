@@ -517,7 +517,7 @@ describe('any number of Annexures', () => {
 });
 
 describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () => {
-  const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: the Annexure and fee of its course are filled in' };
+  const CONFIGURE = { code: 'CONFIGURE', text: 'Configure this batch: its Annexure and fee' };
 
   it('waits for its own Configure even when its course has a fee, and starts alone with it', async () => {
     started.push(batch(70, course(70)), batch(71, course(70)));
@@ -545,6 +545,42 @@ describe('each started batch configured on its own (OPEN_QUESTIONS Q-65)', () =>
     expect(log.rows).toEqual([{ user_name: 'Test super', reason: 'Configured in Started Courses' }]);
     expect((await t.db.query<{ configured_by: string | null }>('SELECT configured_by FROM batches WHERE id = $1', [a.id])).rows[0]!.configured_by).toBe(t.users.super.id);
     expect((await configure(b.id)).body.message).toBe('IPP batch 71 is configured and has started its milestones.');
+  });
+
+  it('is asked for its own Annexure and fee: another one than the course has is of this batch alone', async () => {
+    started.push(batch(80, course(70)), batch(81, course(70)), batch(82, course(70), { students: null }));
+    await sync();
+    const [a, b, c] = [(await inLobby('IPP batch 80'))!, (await inLobby('IPP batch 81'))!, (await inLobby('IPP batch 82'))!];
+    const [one, two] = [await annexureId(t.db, 'ANNEXURE_1'), await annexureId(t.db, 'ANNEXURE_2')];
+    const send = (id: string, body: object) => t.as('super').post(`/lobby/${id}/configure`, body);
+    const fee = { fee_per_student: '12000', gst_rate: '18' };
+    const terms = async (id: string) => (await t.db.query<{ terms: { annexure: { id: string }; financial: { own_fee?: true; fee_per_student: string } } }>('SELECT terms FROM batch_financial_snapshots WHERE batch_id = $1', [id])).rows[0]?.terms;
+    const fees = async () => (await t.db.query<{ n: number }>('SELECT count(*)::int AS n FROM course_financial_configs WHERE course_id = $1', [a.course_id])).rows[0]!.n;
+    const before = await fees();
+    /* Refused as a whole: nothing of it is kept. */
+    expect((await send(a.id, { fee })).status).toBe(422);
+    expect((await send(a.id, { annexure_type_id: one, fee: { ...fee, gst_rate: '60' } })).status).toBe(422);
+    expect((await send(a.id, { annexure_type_id: one, fee: { ...fee, milestone_config_set_id: '00000000-0000-4000-8000-000000000000' } })).status).toBe(422);
+    expect((await inLobby('IPP batch 80'))!.needs).toEqual([CONFIGURE]);
+    /* Another Annexure and fee. */
+    const r = await send(a.id, { annexure_type_id: two, fee });
+    expect(r.body.message, JSON.stringify(r.body)).toBe('IPP batch 80 is configured and has started its milestones.');
+    expect(await terms(a.id)).toMatchObject({ annexure: { id: two }, financial: { own_fee: true, fee_per_student: '12000.00' } });
+    const log = await t.db.query<{ after: object }>("SELECT after FROM audit_logs WHERE action = 'batch.configure' AND record_id = $1", [a.id]);
+    expect(log.rows[0]!.after).toMatchObject({ annexure_type_id: two, fee_for_this_batch_only: true, fee_per_student: '12000.00' });
+    /* The same as the course has: it is that of the course. */
+    expect((await send(b.id, { annexure_type_id: one, fee: { ...fee, fee_per_student: '10000' } })).status).toBe(200);
+    expect((await terms(b.id))!.financial).toMatchObject({ fee_per_student: '10000.00' });
+    expect((await terms(b.id))!.financial.own_fee).toBeUndefined();
+    /* One that still waits keeps what was entered until it starts. */
+    expect((await send(c.id, { annexure_type_id: one, fee: { ...fee, fee_per_student: '13000' } })).body.message).toContain('It still waits');
+    expect(await terms(c.id)).toBeUndefined();
+    started = started.map((x) => ((x as { id: string }).id === batch(82, course(70)).id ? batch(82, course(70)) : x));
+    await sync();
+    await t.as('super').post(`/batches/${c.id}/initialize`);
+    expect(await terms(c.id)).toMatchObject({ financial: { own_fee: true, fee_per_student: '13000.00' } });
+    /* The course has the fee it had. */
+    expect(await fees()).toBe(before);
   });
 
   it('says what a configured batch still waits for', async () => {

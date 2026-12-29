@@ -33,6 +33,8 @@ interface BatchRow {
   start_date: string | null;
   end_date: string | null;
   annexure_type_id: string | null;
+  /* Entered when the batch was configured, when it is not the fee of its course. */
+  configured_fee?: OwnFee | null;
 }
 
 export interface Terms {
@@ -54,6 +56,8 @@ export interface Terms {
     bid_reference: string | null;
     effective_from: string;
     effective_to: string | null;
+    /* Only with own_fee, when the payment terms were chosen for this batch: a set, or null = those that usually apply. */
+    milestone_config_set_id?: string | null;
   };
   milestone_set: { id: string; name: string; version: number; effective_from: string; effective_to: string | null };
   milestones: MilestoneTerms[];
@@ -61,7 +65,7 @@ export interface Terms {
 
 /* A fee of one batch alone. Without a pricing method it is charged as the course's fee under the Annexure is, else per candidate. */
 export type OwnFee = Pick<Terms['financial'], 'fee_per_student' | 'fee_includes_gst' | 'tax_treatment' | 'gst_rate' | 'bid_reference'> &
-  Partial<Pick<Terms['financial'], 'pricing_method' | 'billing_units'>>;
+  Partial<Pick<Terms['financial'], 'pricing_method' | 'billing_units' | 'milestone_config_set_id'>>;
 
 export type TermsProblem = 'NOT_APPROVED' | 'NO_FINANCIAL_CONFIG' | 'NO_MILESTONE_CONFIG' | 'PINNED_SET_NOT_ACTIVE';
 
@@ -94,7 +98,7 @@ const termFields = ({ annexure, financial: f, milestone_set, milestones }: Terms
 
 const lockBatch = (db: Db, id: string) =>
   one<BatchRow>(
-    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id
+    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id, configured_fee
      FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
     [id],
     db,
@@ -127,15 +131,15 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
         bid_reference: own.bid_reference,
         effective_from: b.start_date,
         effective_to: null,
-        milestone_config_set_id: ofCourse?.milestone_config_set_id ?? null,
+        milestone_config_set_id: own.milestone_config_set_id !== undefined ? own.milestone_config_set_id : (ofCourse?.milestone_config_set_id ?? null),
       }
     : ofCourse;
   if (!fin) return { problem: 'NO_FINANCIAL_CONFIG' };
   const effective = `status = 'ACTIVE' AND effective_from <= $2::date AND (effective_to IS NULL OR effective_to >= $2::date)`;
   const set = fin.milestone_config_set_id
     ? await one<Terms['milestone_set']>(
-        `SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets WHERE id = $1 AND ${effective}`,
-        [fin.milestone_config_set_id, b.start_date],
+        `SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets WHERE id = $1 AND annexure_type_id = $3 AND ${effective}`,
+        [fin.milestone_config_set_id, b.start_date, b.annexure_type_id],
         db,
       )
     : /* The most specific active set: of the course, else of the program, else of the whole Annexure. */
@@ -160,7 +164,8 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
     [b.course_id],
     db,
   ))!;
-  const { milestone_config_set_id: _pinned, ...financial } = fin;
+  const { milestone_config_set_id: pinned, ...rest } = fin;
+  const financial = own && own.milestone_config_set_id !== undefined ? { ...rest, milestone_config_set_id: pinned } : rest;
   return { terms: { annexure, program, course, financial, milestone_set: set, milestones } };
 }
 
@@ -198,7 +203,7 @@ export async function initializeFinancialWorkflow(
   if (!b) return { initialized: false, problem: 'NOT_APPROVED' };
   const existing = await one('SELECT 1 FROM batch_financial_snapshots WHERE batch_id = $1', [batchId], db);
   if (existing) return { initialized: false };
-  const r = await resolveTerms(db, b);
+  const r = await resolveTerms(db, b, b.configured_fee);
   if ('problem' in r) return { initialized: false, problem: r.problem };
   const snap = (await one<{ id: string }>(
     `INSERT INTO batch_financial_snapshots (batch_id, revision, annexure_type_id, financial_config_id, milestone_config_set_id, terms, created_by)
@@ -261,7 +266,7 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
   const was = last.terms.financial;
   const kept = was.own_fee && !otherAnnexure ? was : null;
   /* Another amount under the same Annexure is charged as the batch's own fee was (per student, month or day), unless it says how. */
-  const own = fee === 'COURSE' ? null : fee ? { ...fee, ...(kept && !fee.pricing_method ? { pricing_method: kept.pricing_method, billing_units: kept.billing_units } : {}) } : kept;
+  const own = fee === 'COURSE' ? null : fee ? { ...fee, ...(kept && kept.milestone_config_set_id !== undefined ? { milestone_config_set_id: kept.milestone_config_set_id } : {}), ...(kept && !fee.pricing_method ? { pricing_method: kept.pricing_method, billing_units: kept.billing_units } : {}) } : kept;
   const r = await resolveTerms(db, b, own);
   if ('problem' in r) return r;
   const wanted = new Set(r.terms.milestones.map((m) => m.sequence));

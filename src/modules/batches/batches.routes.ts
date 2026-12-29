@@ -13,6 +13,19 @@ import { database } from '../../db/database';
 /* Batch management (PRD §4), a batch's milestones (§19) and the review of API differences (§4.6). */
 export const batchesApi = new Api('Batches');
 
+/* The fee of one batch alone, in a change of its configuration and when it is configured (lobby.routes.ts). */
+export const oneBatchFee = z
+  .object({
+    fee_per_student: amount('Per student course fee'),
+    fee_includes_gst: flag('fee_includes_gst').default(false),
+    tax_treatment: z.enum(['TAXABLE', 'EXEMPT', 'NOT_APPLICABLE']).default('TAXABLE'),
+    gst_rate: percent('GST percentage', { allowZero: true }).default('0'),
+    bid_reference: optionalText('Bid reference', 200).optional(),
+    pricing_method: z.enum(['PER_CANDIDATE', 'PER_MONTH', 'PER_DAY']).optional(),
+    billing_units: amount('Billing units').nullable().optional(),
+  })
+  .strict();
+
 const approvedQuantity = z
   .number({ invalid_type_error: 'Approved candidates must be a number' })
   .int('Approved candidates must be a whole number')
@@ -197,18 +210,7 @@ batchesApi.post(
       .object({
         reason,
         annexure_type_id: uuid.optional(),
-        fee: z
-          .object({
-            fee_per_student: amount('Per student course fee'),
-            fee_includes_gst: flag('fee_includes_gst').default(false),
-            tax_treatment: z.enum(['TAXABLE', 'EXEMPT', 'NOT_APPLICABLE']).default('TAXABLE'),
-            gst_rate: percent('GST percentage', { allowZero: true }).default('0'),
-            bid_reference: optionalText('Bid reference', 200).optional(),
-            pricing_method: z.enum(['PER_CANDIDATE', 'PER_MONTH', 'PER_DAY']).optional(),
-            billing_units: amount('Billing units').nullable().optional(),
-          })
-          .strict()
-          .optional(),
+        fee: oneBatchFee.optional(),
         engagement_order: optionalText('Engagement order', 200).optional(),
         course_fee: flag('course_fee').optional(),
         cancel_invoices: z.array(uuid).min(1).max(100).optional(),
