@@ -87,7 +87,7 @@ const present = (v: unknown) => v !== undefined && v !== null && !(typeof v === 
 const str = (v: unknown) => String(v).trim();
 
 /* Reads one record through the mapping; problems with single values are warnings and the value is left out. */
-async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, warn: (m: string) => void): Promise<Incoming> {
+async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, warn: (m: string) => void, unsure: Set<string>): Promise<Incoming> {
   const raw = (f: Mappable) => {
     const p = c.field_mapping[f];
     return p ? pathValue(record, p) : undefined;
@@ -192,11 +192,34 @@ async function read(db: Db, who: By | null, c: ApiConfigRow, record: unknown, wa
       code: short(raw('centre_code'), 60),
       name: short(raw('centre_name'), 200),
       district: short(raw('district_name'), 200),
+      district_unsure: unsure.has(centreKey(c, record)),
     }),
     external_started_at: moment('started_at'),
     external_ended_at: moment('ended_at'),
   };
   return { external_id, values, program_id, info };
+}
+
+/*
+ * The centres that one answer places in more than one district (each batch there has a district of its own). Following every record
+ * would change the centre back and forth at each call.
+ */
+const centreKey = (c: ApiConfigRow, record: unknown): string => {
+  const at = (f: 'centre_external_id' | 'centre_code' | 'centre_name') => (c.field_mapping[f] ? pathValue(record, c.field_mapping[f]!) : undefined);
+  const v = [at('centre_external_id'), at('centre_code'), at('centre_name')].find(present);
+  return present(v) ? str(v).toLowerCase() : '';
+};
+function unsureCentres(c: ApiConfigRow, records: unknown[]): Set<string> {
+  const districts = new Map<string, string>();
+  const out = new Set<string>();
+  for (const record of records) {
+    const key = centreKey(c, record);
+    const v = c.field_mapping.district_name ? pathValue(record, c.field_mapping.district_name) : undefined;
+    if (!key || !present(v)) continue;
+    if (districts.has(key) && districts.get(key) !== str(v)) out.add(key);
+    districts.set(key, str(v));
+  }
+  return out;
 }
 
 const short = (v: unknown, max: number): string | null => (present(v) ? str(v).slice(0, max) : null);
@@ -328,8 +351,8 @@ async function openConflict(db: Db, who: By | null, b: Local, field: Field, loca
   return true;
 }
 
-async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, logId: string, warn: (m: string) => void, seen: Set<string>) {
-  const inc = await read(db, who, c, record, warn);
+async function handle(db: Db, who: By | null, c: ApiConfigRow, record: unknown, logId: string, warn: (m: string) => void, seen: Set<string>, unsure: Set<string>) {
+  const inc = await read(db, who, c, record, warn, unsure);
   if (seen.has(inc.external_id)) throw new Skip('The same batch id appears more than once in the answer; only the first is used');
   seen.add(inc.external_id);
   const b = await one<Local>(`SELECT ${LOCAL_COLUMNS} FROM batches WHERE external_id = $1 FOR UPDATE`, [inc.external_id], db);
@@ -571,6 +594,7 @@ async function run(connection: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', wh
     }
     result.records_received = records.length;
     const seen = new Set<string>();
+    const unsure = unsureCentres(c, records);
     for (const [i, record] of records.entries()) {
       const label = (() => {
         const p = c.field_mapping.external_id;
@@ -579,7 +603,7 @@ async function run(connection: ApiConfigRow, trigger: 'MANUAL' | 'SCHEDULED', wh
       })();
       const warnings: string[] = [];
       try {
-        const r = await db.transaction((tx) => handle(tx, who, c, record, log.id, (m) => warnings.push(m), seen));
+        const r = await db.transaction((tx) => handle(tx, who, c, record, log.id, (m) => warnings.push(m), seen, unsure));
         result[r.outcome] += 1;
         result.conflicts += r.conflicts;
         for (const w of warnings) note({ record: label, level: 'warning', message: w });

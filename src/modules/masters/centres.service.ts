@@ -123,6 +123,8 @@ export interface CentreThere {
   code: string | null;
   name: string | null;
   district: string | null;
+  /* The same answer gives this centre several districts: none of them replaces the one known here. */
+  district_unsure?: boolean;
 }
 
 type Known = Pick<CentreRow, 'id' | 'name' | 'code' | 'district_name' | 'source' | 'external_id'>;
@@ -154,14 +156,14 @@ export async function centreFromThere(db: Db, who: By | null, there: CentreThere
       [name, there.code, there.district, there.id],
       db,
     ))!;
-    await audit(db, who, { action: 'centre.create', entity: 'centre', recordId: r.id, after: { ...there, source: 'API' } });
+    await audit(db, who, { action: 'centre.create', entity: 'centre', recordId: r.id, after: { id: there.id, code: there.code, name: there.name, district: there.district, source: 'API' } });
     return r.id;
   }
   /* A value that system does not give keeps what is here. */
   const next = {
     name: there.name ?? known.name,
     code: there.code ?? known.code,
-    district_name: there.district ?? known.district_name,
+    district_name: (there.district_unsure ? known.district_name : null) ?? there.district ?? known.district_name,
     external_id: known.external_id ?? there.id,
     source: 'API' as const,
   };

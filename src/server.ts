@@ -2,6 +2,7 @@ import { createApp } from './app';
 import { env } from './config/env';
 import { connect, describe } from './db/connect';
 import { pending } from './db/migrate';
+import { freeAbandonedLocks } from './jobs/locks';
 import { startScheduler } from './jobs/scheduler';
 import { logger } from './lib/logger';
 
@@ -14,6 +15,8 @@ async function main() {
     logger.error({ waiting }, 'Pending migrations: run `npm run db:migrate` first');
     process.exit(1);
   }
+  const freed = await freeAbandonedLocks(db);
+  if (freed.length) logger.warn({ jobs: freed }, 'Interrupted runs of an earlier process were closed');
   const stopJobs = env.JOBS_ENABLED ? startScheduler() : () => undefined;
   const server = createApp().listen(env.PORT, () => logger.info(`SARTHI Invoicing API on http://localhost:${env.PORT}/api/v1`));
   const stop = () => {

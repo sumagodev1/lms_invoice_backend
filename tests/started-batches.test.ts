@@ -273,6 +273,26 @@ describe('a batch that has started in IPP', () => {
     await sync();
   });
 
+  it('a centre given several districts in one answer keeps its own, instead of changing at every call', async () => {
+    const before = started;
+    const at = (n: number, district: string) => batch(n, course(1), { centre: { id: 'centre-9', code: 'NC-9', name: 'Shared Centre' }, district: { id: district, name: district } });
+    const now = async () => ((await t.as('super').get('/centres?search=Shared')).body.data as { district_name: string }[]).map((c) => c.district_name);
+    const updates = async () => (await t.db.query<{ n: number }>("SELECT count(*)::int AS n FROM audit_logs WHERE action = 'centre.update'")).rows[0]!.n;
+    started = [...before, at(90, 'Nashik'), at(91, 'Pune'), at(92, 'Dhule')];
+    await sync();
+    const n = await updates();
+    await sync();
+    await sync();
+    expect(await now()).toEqual(['Nashik']);
+    expect(await updates()).toBe(n);
+    /* With one district again, it follows. */
+    started = [...before, at(90, 'Pune'), at(91, 'Pune'), at(92, 'Pune')];
+    await sync();
+    expect(await now()).toEqual(['Pune']);
+    expect(await updates()).toBe(n + 1);
+    started = before;
+  });
+
   it('takes the centre entered here by hand with the same code, and a new centre is added', async () => {
     const mine = (await t.as('super').post('/centres', { name: 'Nashik', code: 'NC-2' })).body.data as { id: string };
     const at = (n: number, id: string, code: string, name: string, district: string) => batch(n, course(1), { centre: { id, code, name }, district: { id: district, name: district } });
