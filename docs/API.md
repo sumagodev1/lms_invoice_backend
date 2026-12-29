@@ -237,7 +237,8 @@ request are in the interactive documentation at `/api/v1/docs` (on by default ou
 | POST | `/api-configs/:id/test` | `api_config.configure` | Calls the API once: number of records, the field paths of one record and how the mapping reads it. Recognises the fields while there is no batch id. Saves no batch |
 | POST | `/api-configs/:id/sync` | `api_config.sync` | Runs a synchronization now |
 | GET | `/api-configs/:id/sync-logs` | `api_config.view` | Synchronization history of a configuration, newest first |
-| GET | `/api-sync-logs/:id` | `api_config.view` | One synchronization: counts and the records skipped or with warnings |
+| GET | `/api-sync-logs` | `api_config.view` | The last calls of every API connection, newest first; changes=true: only those that changed something or failed |
+| GET | `/api-sync-logs/:id` | `api_config.view` | One synchronization: counts, what it changed on each batch (at most 200) and the records skipped or with warnings |
 
 ## Settings
 

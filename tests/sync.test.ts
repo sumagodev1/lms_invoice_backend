@@ -138,6 +138,31 @@ describe('synchronization', () => {
     expect(accept.body.data.field_sources.batch_quantity).toBe('API');
   });
 
+  it('each call says what it changed; the list can leave out those that changed nothing', async () => {
+    const call = async (over: object) => {
+      answer = { status: 200, body: { data: { items: [record({ batchId: 'EXT-LOG', batchName: 'Logged batch', ...over })] } } };
+      await sync();
+      const list = (await t.as('admin').get('/api-sync-logs?limit=1')).body.data as { id: string; configuration_name: string }[];
+      return (await t.as('admin').get(`/api-sync-logs/${list[0]!.id}`)).body.data as { id: string; changes: { action: string; batch_name: string; before: object | null; after: Record<string, unknown> }[] };
+    };
+    const first = await call({});
+    expect(first.changes).toHaveLength(1);
+    expect(first.changes[0]).toMatchObject({ action: 'batch.sync_create', batch_name: 'Logged batch', before: null, after: { batch_quantity: 30 } });
+    expect(first.changes[0]!.after).not.toHaveProperty('sync_log_id');
+    const none = await call({});
+    expect(none.changes).toEqual([]);
+    const second = await call({ qty: '28' });
+    expect(second.changes).toMatchObject([{ action: 'batch.sync_update', before: { batch_quantity: 30 }, after: { batch_quantity: 28 } }]);
+    expect((await t.as('admin').patch(`/batches/${(await batchByExternal('EXT-LOG')).id}`, { batch_quantity: 25 })).status).toBe(200);
+    const third = await call({ qty: '27' });
+    expect(third.changes).toMatchObject([{ action: 'batch_conflict.open', batch_name: 'Logged batch', before: { batch_quantity: 25 }, after: { batch_quantity: 27 } }]);
+    const ids = async (q: string) => ((await t.as('admin').get(`/api-sync-logs${q}`)).body.data as { id: string }[]).map((l) => l.id);
+    expect(await ids('')).toContain(none.id);
+    const changed = await ids('?changes=true');
+    expect(changed).toEqual(expect.arrayContaining([first.id, second.id, third.id]));
+    expect(changed).not.toContain(none.id);
+  });
+
   it('a dismissed difference is not raised again for the same API value', async () => {
     const b = await batchByExternal('EXT-2');
     await t.as('admin').patch(`/batches/${b.id}`, { name: 'Renamed by hand' });

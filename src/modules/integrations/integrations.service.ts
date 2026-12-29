@@ -183,13 +183,35 @@ export const integrationsService = {
     );
   },
 
+  calls: (changes: boolean, limit: number) =>
+    rows(
+      `SELECT l.id, c.name AS configuration_name, l.trigger, l.status, l.started_at, l.finished_at, l.records_received, l.created, l.updated,
+              l.unchanged, l.skipped, l.conflicts, l.error_message, u.name AS triggered_by_name
+       FROM api_sync_logs l JOIN api_configurations c ON c.id = l.configuration_id LEFT JOIN users u ON u.id = l.triggered_by
+       ${changes ? "WHERE l.created > 0 OR l.updated > 0 OR l.conflicts > 0 OR l.status = 'FAILED'" : ''}
+       ORDER BY l.started_at DESC LIMIT $1`,
+      [limit],
+    ),
+
   log: async (logId: string) => {
-    const l = await one(
+    const l = await one<{ started_at: Date; finished_at: Date | null; created: number; updated: number; conflicts: number }>(
       `SELECT l.*, c.name AS configuration_name, u.name AS triggered_by_name FROM api_sync_logs l
        JOIN api_configurations c ON c.id = l.configuration_id LEFT JOIN users u ON u.id = l.triggered_by WHERE l.id = $1`,
       [logId],
     );
     if (!l) throw AppError.notFound('Sync log not found');
-    return l;
+    /* Nothing is stored twice: each change is a row of the audit log that names this call. The times only keep the search short. */
+    const changes = await rows(
+      `SELECT a.id, a.action, b.id AS batch_id, b.name AS batch_name, b.external_code,
+              CASE WHEN a.action <> 'batch_conflict.open' THEN a.before
+                   WHEN a.after->>'field' = 'course_id' THEN a.after->'local_value' ELSE jsonb_build_object(a.after->>'field', a.after->'local_value') END AS before,
+              CASE WHEN a.action <> 'batch_conflict.open' THEN a.after - 'sync_log_id'
+                   WHEN a.after->>'field' = 'course_id' THEN a.after->'api_value' ELSE jsonb_build_object(a.after->>'field', a.after->'api_value') END AS after
+       FROM audit_logs a LEFT JOIN batches b ON b.id::text = CASE WHEN a.action = 'batch_conflict.open' THEN a.after->>'batch_id' ELSE a.record_id END
+       WHERE a.created_at >= $2 AND a.created_at <= coalesce($3::timestamptz, now()) + interval '1 minute' AND a.after->>'sync_log_id' = $1
+       ORDER BY a.id LIMIT 200`,
+      [logId, l.started_at, l.finished_at],
+    );
+    return { ...l, changes };
   },
 };

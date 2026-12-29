@@ -324,7 +324,7 @@ async function openConflict(db: Db, who: By | null, b: Local, field: Field, loca
     body: 'Nothing was changed here. Open the batch to take the new value or keep the one here.',
     batchId: b.id,
   });
-  await audit(db, who, { action: 'batch_conflict.open', entity: 'batch_conflict', recordId: r.id, after: { batch_id: b.id, field, local_value: local, api_value: apiValue } });
+  await audit(db, who, { action: 'batch_conflict.open', entity: 'batch_conflict', recordId: r.id, after: { batch_id: b.id, field, local_value: local, api_value: apiValue, sync_log_id: logId } });
   return true;
 }
 

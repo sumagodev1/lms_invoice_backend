@@ -124,7 +124,18 @@ integrationsApi.get(
 );
 
 integrationsApi.get(
+  '/api-sync-logs',
+  {
+    auth: 'user',
+    can: 'api_config.view',
+    summary: 'The last calls of every API connection, newest first; changes=true: only those that changed something or failed',
+    query: z.object({ changes: z.enum(['true', 'false']).default('false'), limit: z.coerce.number().int().min(1).max(100).default(50) }).strict(),
+  },
+  async (c) => ok(c.res, await integrationsService.calls(c.query.changes === 'true', c.query.limit)),
+);
+
+integrationsApi.get(
   '/api-sync-logs/:id',
-  { auth: 'user', can: 'api_config.view', summary: 'One synchronization: counts and the records skipped or with warnings', params: idParams, notFound: 'Sync log not found' },
+  { auth: 'user', can: 'api_config.view', summary: 'One synchronization: counts, what it changed on each batch (at most 200) and the records skipped or with warnings', params: idParams, notFound: 'Sync log not found' },
   async (c) => ok(c.res, await integrationsService.log(c.params.id)),
 );
