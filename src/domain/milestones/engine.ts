@@ -234,9 +234,9 @@ async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, In
  * the batch before this) is only possible while no invoice is issued (OPEN_QUESTIONS Q-58).
  *
  * The fee: `fee` = one of this batch alone; 'COURSE' = that of its course. Without it, a batch with a fee of its own keeps it under
- * the same Annexure; every other takes that of its course.
+ * the same Annexure; every other takes that of its course. `cancelled`: the numbers of the invoices cancelled for it, for the log.
  */
-export async function reviseTerms(db: Db, batchId: string, who: By, reason: string, fee?: OwnFee | 'COURSE'): Promise<{ revision: number } | { problem: TermsProblem }> {
+export async function reviseTerms(db: Db, batchId: string, who: By, reason: string, fee?: OwnFee | 'COURSE', cancelled: string[] = []): Promise<{ revision: number } | { problem: TermsProblem }> {
   const b = await lockBatch(db, batchId);
   if (!b) return { problem: 'NOT_APPROVED' };
   const last = await one<{ id: string; revision: number; annexure_type_id: string; terms: Terms }>(
@@ -321,7 +321,7 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
     recordId: b.id,
     reason,
     before: { revision: last.revision, ...d.before },
-    after: { snapshot_id: snap.id, revision, ...d.after },
+    after: { snapshot_id: snap.id, revision, ...d.after, ...(cancelled.length ? { cancelled_invoices: cancelled } : {}) },
   });
   await refreshBatch(db, b.id);
   return { revision };

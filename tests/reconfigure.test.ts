@@ -271,6 +271,40 @@ describe('changing a batch that is already configured', () => {
     expect(await stored()).toMatchObject({ status: 'CANCELLED', taxable_amount: '150000.00' });
   });
 
+  it('cancels the issued invoices together with the change of the Annexure, when every one of them is named', async () => {
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1');
+    const invoice = await invoiceFirst(batchId);
+    const get = async () => (await t.as('super').get(`/batches/${batchId}`)).body.data;
+    const status = async () => (await t.db.query<{ status: string }>('SELECT status FROM invoices WHERE id = $1', [invoice.id])).rows[0]!.status;
+    expect((await get()).invoices).toEqual([{ id: invoice.id, invoice_number: invoice.invoice_number, milestone_code: 'M1', has_payment: false }]);
+    const swap = { annexure_type_id: two, fee: fee('11800.00'), cancel_invoices: [invoice.id] };
+    /* Only for another Annexure, only what is there, and nothing is cancelled when the rest is refused. */
+    expect((await change(batchId, { fee: fee('11800.00'), cancel_invoices: [invoice.id] })).status).toBe(422);
+    expect((await change(batchId, { ...swap, cancel_invoices: [batchId] })).body.message).toMatch(/have changed meanwhile/);
+    expect((await change(batchId, { annexure_type_id: two, cancel_invoices: [invoice.id] })).status).toBe(409);
+    expect(await status()).toBe('ISSUED');
+    /* A payment prevents it. */
+    const paid = await t.as('super').post(`/invoices/${invoice.id}/payments`, { amount: '1000.00', payment_date: '2027-01-05', payment_mode: 'NEFT', transaction_reference: 'TEST-1' });
+    expect(paid.status, JSON.stringify(paid.body)).toBe(201);
+    expect((await get()).invoices[0].has_payment).toBe(true);
+    const held = await change(batchId, swap);
+    expect(held.status).toBe(409);
+    expect(held.body.message).toContain(`have been received on invoice ${invoice.invoice_number}. Reverse them`);
+    const payment = (await t.db.query<{ id: string }>('SELECT id FROM invoice_payments WHERE invoice_id = $1', [invoice.id])).rows[0]!.id;
+    const back = await t.as('super').post(`/payments/${payment}/reverse`, { reason: 'Entered wrongly' });
+    expect(back.status, JSON.stringify(back.body)).toBe(200);
+    expect((await get()).invoices[0].has_payment).toBe(false);
+
+    const r = await change(batchId, swap);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.data).toMatchObject({ annexure_name: 'Annexure 2', invoices: [], snapshot: { revision: 2 } });
+    expect((await milestonesOf(t, batchId)).map((m) => m.percentage)).toEqual(['40.00', '30.00', '20.00', '10.00']);
+    expect((await t.db.query('SELECT status, cancel_reason, taxable_amount::text FROM invoices WHERE id = $1', [invoice.id])).rows).toEqual([{ status: 'CANCELLED', cancel_reason: 'Configured wrongly', taxable_amount: '150000.00' }]);
+    const log = (await t.db.query<{ after: object }>("SELECT after FROM audit_logs WHERE action = 'batch.terms_revision' AND record_id = $1", [batchId])).rows;
+    expect(log).toEqual([{ after: expect.objectContaining({ annexure: 'Annexure 2', cancelled_invoices: [invoice.invoice_number] }) }]);
+    expect((await t.db.query("SELECT reason FROM audit_logs WHERE action = 'invoice.cancel' AND record_id = $1", [invoice.id])).rows).toEqual([{ reason: 'Configured wrongly' }]);
+  });
+
   it('keeps the whole at 100% when payment terms change after an invoice', async () => {
     const { batchId, courseId } = await approvedBatch(t, 'ANNEXURE_1');
     await invoiceFirst(batchId);

@@ -176,6 +176,19 @@ export async function refreshCounts(db: Db, who: By | null, batchId: string, rea
   }
 }
 
+/* Cancels an invoice (Q-3) within a transaction that does more, such as giving its batch another Annexure (Q-58). */
+export async function cancelIn(tx: Db, who: By, id: string, reason: string) {
+  await lockBatchOf(tx, 'invoices', id);
+  const inv = await one<{ status: string; invoice_number: string; batch_id: string }>('SELECT status, invoice_number, batch_id FROM invoices WHERE id = $1 FOR UPDATE', [id], tx);
+  if (!inv) throw AppError.notFound('Invoice not found');
+  if (inv.status !== 'ISSUED') throw AppError.state('This invoice is already cancelled.');
+  const received = (await one<{ n: string }>(`SELECT (${receivedSql('i')})::numeric(14,2)::text AS n FROM invoices i WHERE i.id = $1`, [id], tx))!.n;
+  if (dec(received).gt(0)) throw AppError.state(`Payments of ₹${inr(received)} have been received on invoice ${inv.invoice_number}. Reverse them, with a reason, before cancelling it.`);
+  await tx.query("UPDATE invoices SET status = 'CANCELLED', cancelled_at = now(), cancelled_by = $2, cancel_reason = $3 WHERE id = $1", [id, who.id, reason]);
+  await audit(tx, who, { action: 'invoice.cancel', entity: 'invoice', recordId: id, reason, before: { status: 'ISSUED' }, after: { status: 'CANCELLED', invoice_number: inv.invoice_number } });
+  await refreshBatch(tx, inv.batch_id);
+}
+
 /* The same for every milestone of a page of the grid that has no invoice yet: by milestone id. */
 async function amountsOf(milestoneIds: string[]) {
   const out = new Map<string, { taxable: string; gst: string; total: string }>();
@@ -626,20 +639,7 @@ export const invoicesService = {
   /* ── Cancel (PRD §17) ─────────────────────────────────────────────────────────────────────────────────────────────── */
   cancel(who: By, id: string, reason: string) {
     return transaction(async (tx) => {
-      await lockBatchOf(tx, 'invoices', id);
-      const inv = await one<{ status: string; invoice_number: string; batch_id: string }>(
-        'SELECT status, invoice_number, batch_id FROM invoices WHERE id = $1 FOR UPDATE',
-        [id],
-        tx,
-      );
-      if (!inv) throw AppError.notFound('Invoice not found');
-      if (inv.status !== 'ISSUED') throw AppError.state('This invoice is already cancelled.');
-      const received = (await one<{ n: string }>(`SELECT (${receivedSql('i')})::numeric(14,2)::text AS n FROM invoices i WHERE i.id = $1`, [id], tx))!.n;
-      if (dec(received).gt(0))
-        throw AppError.state(`Payments of ₹${inr(received)} have been received on this invoice. Reverse them, with a reason, before cancelling it.`);
-      await tx.query("UPDATE invoices SET status = 'CANCELLED', cancelled_at = now(), cancelled_by = $2, cancel_reason = $3 WHERE id = $1", [id, who.id, reason]);
-      await audit(tx, who, { action: 'invoice.cancel', entity: 'invoice', recordId: id, reason, before: { status: 'ISSUED' }, after: { status: 'CANCELLED', invoice_number: inv.invoice_number } });
-      await refreshBatch(tx, inv.batch_id);
+      await cancelIn(tx, who, id, reason);
       return getInvoice(id, tx);
     });
   },
