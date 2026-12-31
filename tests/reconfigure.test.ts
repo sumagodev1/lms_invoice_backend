@@ -34,6 +34,25 @@ async function invoiceFirst(batchId: string) {
   return r.body.data as { id: string; invoice_number: string };
 }
 
+describe('the batch on an invoice', () => {
+  it('is its batch id, in the description and the basis; a batch without one keeps its name', async () => {
+    const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { name: 'A name nobody goes by' });
+    await t.db.query("UPDATE batches SET source = 'API', external_id = 'x-900', external_code = 'IPP-B-0900' WHERE id = $1", [batchId]);
+    const issued = await invoiceFirst(batchId);
+    const { content } = (await t.as('super').get(`/invoices/${issued.id}`)).body.data;
+    expect(content.line.description).toContain('– Batch IPP-B-0900 –');
+    expect(content.basis).toContain('of Batch IPP-B-0900 (');
+    expect(content.line.description + content.basis).not.toContain('A name nobody goes by');
+
+    const byHand = (await approvedBatch(t, 'ANNEXURE_1', { name: 'Entered by hand' })).batchId;
+    const other = (await t.as('super').get(`/invoices/${(await invoiceFirst(byHand)).id}`)).body.data.content;
+    expect(other.line.description).toContain('– Batch Entered by hand –');
+    expect(other.basis).toContain('of Batch Entered by hand (');
+    /* These two are no started courses of the tests below. */
+    await t.db.query("UPDATE batches SET source = 'MANUAL' WHERE id = $1", [batchId]);
+  });
+});
+
 describe('the started courses', () => {
   /* Batches as the synchronization leaves them (tests/started-batches.test.ts proves that part). */
   const fromThere = (id: string, code: string) => t.db.query("UPDATE batches SET source = 'API', external_id = $2, external_code = $2, external_started_at = now() WHERE id = $1", [id, code]);

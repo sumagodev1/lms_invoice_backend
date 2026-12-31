@@ -65,6 +65,9 @@ export interface InvoiceBatch {
   engagement_order?: string | null;
 }
 
+/* The batch as an invoice prints it: its batch id, which identifies it; the name only for a batch without one (OPEN_QUESTIONS Q-78). */
+const batchId = (b: InvoiceBatch): string => b.external_code || b.name;
+
 export interface PoReference {
   number: string;
   source: 'CLIENT' | 'SARTHI';
@@ -146,7 +149,7 @@ export function buildInvoiceContent(i: {
   const wording = {
     program: t.program.name,
     course: t.course.name,
-    batch: i.batch.name,
+    batch: batchId(i.batch),
     centre: i.batch.centre_name ?? null,
     annexure: t.annexure.name,
     milestone: i.milestone,
@@ -167,7 +170,7 @@ export function buildInvoiceContent(i: {
   const basis = i.basisFormat
     ? renderBasis(i.basisFormat, {
         PERCENTAGE: dec(line.percentage).toString(),
-        BATCH: i.batch.name,
+        BATCH: batchId(i.batch),
         QUANTITY: String(line.quantity),
         RATE: rupees(values.unit_price_excl),
         RATE_WITH_GST: rupees(values.unit_price_incl),
