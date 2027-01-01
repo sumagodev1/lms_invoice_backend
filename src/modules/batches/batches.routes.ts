@@ -203,13 +203,14 @@ batchesApi.post(
     auth: 'user',
     can: 'financial_config.activate',
     summary:
-      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (invoices already issued are cancelled with it when cancel_invoices names every one of them, which needs invoices.cancel and no payment on them; else only while none is issued), or to another fee, of this batch alone, with its pricing (needs financial_config.configure); course_fee = back to the fee of its course. engagement_order (needs batches.edit): alone, it leaves the terms as they are. Without either, a batch with a fee of its own keeps it under the same Annexure. Milestones with an invoice keep their terms, unless reissue_invoices names every issued invoice (needs invoices.cancel and invoices.generate, and no payment on them): each is cancelled and a new one issued on the new terms, all or nothing',
+      'Changes the configuration of a batch whose invoicing is already configured, with a reason (new snapshot revision): to what is in force now, to another Annexure (invoices already issued are cancelled with it when cancel_invoices names every one of them, which needs invoices.cancel and no payment on them; else only while none is issued), to another row of the Annexure table (null = the terms of the whole Annexure), or to another fee, of this batch alone, with its pricing (needs financial_config.configure); course_fee = back to the fee of its course. engagement_order (needs batches.edit): alone, it leaves the terms as they are. Without either, a batch with a fee of its own keeps it under the same Annexure. Milestones with an invoice keep their terms, unless reissue_invoices names every issued invoice (needs invoices.cancel and invoices.generate, and no payment on them): each is cancelled and a new one issued on the new terms, all or nothing',
     params: idParams,
     notFound: 'Batch not found',
     body: z
       .object({
         reason,
         annexure_type_id: uuid.optional(),
+        annexure_row_id: uuid.nullable().optional(),
         fee: oneBatchFee.optional(),
         engagement_order: optionalText('Engagement order', 200).optional(),
         course_fee: flag('course_fee').optional(),

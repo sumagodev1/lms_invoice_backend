@@ -102,7 +102,7 @@ async function checkRefs(db: Db, courseId: string, annexureId: string, setId: st
   if (!t) throw AppError.validation([{ field: 'body.annexure_type_id', message: 'Choose an Annexure type' }]);
   if (setId) {
     const s = await one<{ annexure_type_id: string; program_id: string | null; course_id: string | null }>(
-      'SELECT annexure_type_id, program_id, course_id FROM milestone_config_sets WHERE id = $1',
+      'SELECT annexure_type_id, program_id, course_id FROM milestone_config_sets WHERE id = $1 AND annexure_row_id IS NULL',
       [setId],
       db,
     );

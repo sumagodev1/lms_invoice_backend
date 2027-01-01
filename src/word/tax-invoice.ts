@@ -2,7 +2,7 @@ import JSZip from 'jszip';
 import type { InvoiceContent } from '../domain/invoice';
 import { displayDate, inr } from '../lib/format';
 import { openDoc } from '../pdf/kit';
-import { gstRows, logoBox, plain, UNIT } from '../pdf/tax-invoice';
+import { gstRows, logoBox, plain, signature, UNIT } from '../pdf/tax-invoice';
 
 /*
  * The tax invoice as a Word file, in the layout of the PDF (src/pdf/tax-invoice.ts) and from the same stored content, so both say
@@ -51,7 +51,7 @@ interface Cell {
 const cell = (c: Cell) =>
   `<w:tc><w:tcPr><w:tcW w:w="${c.w}" w:type="dxa"/>${c.span ? `<w:gridSpan w:val="${c.span}"/>` : ''}${c.fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${c.fill}"/>` : ''}${c.amount ? '<w:noWrap/>' : ''}</w:tcPr>${(c.paras.length ? c.paras : [{ text: '' }]).map((p) => para([p], { size: c.size, align: c.align })).join('')}</w:tc>`;
 const table = (grid: number[], rows: Cell[][]) =>
-  `<w:tbl><w:tblPr><w:tblW w:w="${W}" w:type="dxa"/><w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((k) => `<w:${k} w:val="single" w:sz="4" w:space="0" w:color="111111"/>`).join('')}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="36" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="36" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${grid.map((g) => `<w:gridCol w:w="${g}"/>`).join('')}</w:tblGrid>${rows
+  `<w:tbl><w:tblPr><w:tblW w:w="${W}" w:type="dxa"/><w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((k) => `<w:${k} w:val="single" w:sz="4" w:space="0" w:color="7F7F7F"/>`).join('')}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="36" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="36" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${grid.map((g) => `<w:gridCol w:w="${g}"/>`).join('')}</w:tblGrid>${rows
     .map((r) => `<w:tr><w:trPr><w:cantSplit/></w:trPr>${r.map(cell).join('')}</w:tr>`)
     .join('')}</w:tbl>`;
 
@@ -145,8 +145,8 @@ function body(c: InvoiceContent): string {
 
   /* The signature, kept together. */
   const signer = [s.signatory_name, s.signatory_designation].filter(Boolean).join(', ');
-  out.push(para([{ text: 'For ' }, { text: s.name, bold: true }], { align: 'right', after: 400, keep: true }));
-  out.push(para([{ text: 'Authorised Signatory (Signature & Seal)', bold: true }], { align: 'right', keep: !!signer }));
+  out.push(para([{ text: 'For ' }, { text: s.name, bold: true }], { align: 'right', after: signature(c).room * 20 + 40, keep: true }));
+  out.push(para([{ text: signature(c).text, bold: true }], { align: 'right', keep: !!signer }));
   if (signer) out.push(para([{ text: signer }], { size: S, align: 'right' }));
   return out.join('');
 }

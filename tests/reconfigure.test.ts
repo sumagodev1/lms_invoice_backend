@@ -36,6 +36,7 @@ async function invoiceFirst(batchId: string) {
 
 describe('the batch on an invoice', () => {
   it('is its batch id, in the description and the basis; a batch without one keeps its name', async () => {
+    expect((await t.as('super').patch('/settings', { invoice_basis: '{PERCENTAGE}% of Batch {BATCH} ({QUANTITY} candidates)' })).status).toBe(200);
     const { batchId } = await approvedBatch(t, 'ANNEXURE_1', { name: 'A name nobody goes by' });
     await t.db.query("UPDATE batches SET source = 'API', external_id = 'x-900', external_code = 'IPP-B-0900' WHERE id = $1", [batchId]);
     const issued = await invoiceFirst(batchId);

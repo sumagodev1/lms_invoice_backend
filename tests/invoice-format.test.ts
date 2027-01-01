@@ -132,7 +132,7 @@ describe('the PDF', () => {
       milestones: [],
     };
     const content = buildInvoiceContent({
-      number: 'TEST/0001', date: '2027-01-01', dueDate: '2027-01-31', terms, descriptionFormat: '{MILESTONE} – Batch {BATCH}', snapshotRevision: 1,
+      number: 'TEST/0001', date: '2027-01-01', dueDate: '2027-01-31', terms, descriptionFormat: '{INSTALMENT} instalment ({PERCENTAGE}%) on {CONDITION} – Batch {BATCH}', snapshotRevision: 1,
       batch: { id: 'b', name: 'TB-1', batch_quantity: 10, approved_quantity: null, start_date: '2027-01-01', end_date: '2027-01-31', client_po_number: null, client_po_line_item: null },
       milestone: { id: 'm', sequence: 1, code: 'M1', name: 'Training Commencement', description: null, percentage: '50.00', eligibility_type: 'COMMENCEMENT', eligibility_condition: 'x', date_method: 'START_DATE', date_value: null, fixed_date: null, required_verifications: [], required_documents: [{ code: 'A', label: 'Attendance sheet' }], requires_approval: true, placement_threshold: null, not_payable_after_days: null, payment_terms_days: null, expected_date: '2027-01-01', invoice_quantity: 10 },
       seller: { id: 's', ...COMPANY, country: 'India', email: null, phone: null, signatory_name: null, signatory_designation: null, logo_document_id: null },
@@ -140,7 +140,9 @@ describe('the PDF', () => {
       po: null, sacCode: null, termsAndConditions: 'A term of the test. '.repeat(250), footer: null, replaces: null,
       programmeFormat: '{COURSE} ({ANNEXURE}) – {DURATION}', basisFormat: null, declaration: 'Test declaration.',
     } as unknown as Parameters<typeof buildInvoiceContent>[0]);
-    expect(content.documents).toEqual(['Attendance sheet']);
+    /* The sample of 2027-01-01. */
+    expect(content).toMatchObject({ format: 3, documents: [], programme: 'Test Course (Annexure-I) – One Month' });
+    expect(content.line.description).toBe('1st instalment (50%) on commencement – Batch TB-1');
     const pages = (pdf: Buffer) => pdf.toString('latin1').match(/\/Type \/Page\b/g)?.length ?? 0;
     expect(pages(await renderTaxInvoice(content, { logo: null }))).toBe(2);
     expect(pages(await renderTaxInvoice({ ...content, termsAndConditions: undefined, terms_and_conditions: null } as never, { logo: null }))).toBe(1);

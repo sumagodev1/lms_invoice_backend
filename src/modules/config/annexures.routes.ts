@@ -1,11 +1,17 @@
+import multer from 'multer';
 import { z } from 'zod';
+import { env } from '../../config/env';
 import { json, one, rows, transaction, type Db } from '../../db/database';
 import { Api, by } from '../../http/api';
+import { can, userOf } from '../../http/auth';
 import { AppError } from '../../http/errors';
 import { violated } from '../../http/middleware';
 import { created, ok } from '../../http/respond';
 import { flag, hasChange, idParams, NO_CHANGE, optionalText, text, uuid } from '../../http/schemas';
 import { audit, changes } from '../../lib/audit';
+import { followUp } from '../batches/start';
+import { annexureRowsService } from './annexure-rows.service';
+import { item } from './milestones.routes';
 import { copyTerms } from './milestones.service';
 import { workflowOf } from '../../domain/invoicing';
 import { descriptionProblem, placementOnly, type AnnexureRules } from '../../domain/invoicing/rules';
@@ -50,7 +56,7 @@ const DELETE_PROBLEM = `CASE
     END`;
 
 const SELECT = `SELECT t.id, t.code, t.name, t.description, t.workflow, t.is_active, t.rules, t.invoice_description,
-    (SELECT count(*) FROM milestone_config_sets s WHERE s.annexure_type_id = t.id AND s.status = 'ACTIVE')::int AS active_milestone_sets,
+    (SELECT count(*) FROM milestone_config_sets s WHERE s.annexure_type_id = t.id AND s.annexure_row_id IS NULL AND s.status = 'ACTIVE')::int AS active_milestone_sets,
     (SELECT count(*) FROM batches b WHERE b.annexure_type_id = t.id AND b.deleted_at IS NULL)::int AS batches,
     ${DELETE_PROBLEM} AS delete_problem
   FROM annexure_types t`;
@@ -81,7 +87,7 @@ async function misfits(db: Db, a: AnnexureRow): Promise<string[]> {
   const sets = await rows<{ name: string; version: number; items: MilestoneTerms[] }>(
     `SELECT s.name, s.version, (SELECT json_agg(json_build_object('sequence', i.sequence, 'code', i.code, 'eligibility_type', i.eligibility_type,
         'date_method', i.date_method)) FROM milestone_config_items i WHERE i.set_id = s.id) AS items
-     FROM milestone_config_sets s WHERE s.annexure_type_id = $1 AND s.status = 'ACTIVE' ORDER BY s.name, s.version`,
+     FROM milestone_config_sets s WHERE s.annexure_type_id = $1 AND s.annexure_row_id IS NULL AND s.status = 'ACTIVE' ORDER BY s.name, s.version`,
     [a.id],
     db,
   );
@@ -225,9 +231,77 @@ annexuresApi.delete(
         tx,
       );
       await tx.query('DELETE FROM milestone_config_sets WHERE annexure_type_id = $1', [a.id]);
+      await tx.query('DELETE FROM annexure_rows WHERE annexure_type_id = $1', [a.id]);
       await tx.query('DELETE FROM annexure_types WHERE id = $1', [a.id]);
       await audit(tx, by(c), { action: 'annexure.delete', entity: 'annexure_type', recordId: a.id, before: { ...before, payment_terms: terms } });
     });
     ok(c.res, null, 'Annexure deleted');
+  },
+);
+
+/* ── The table of an Annexure and the payment terms of its rows (OPEN_QUESTIONS Q-80) ─────────────────────────────── */
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: env.UPLOAD_MAX_MB * 1024 * 1024, files: 1, fields: 2 } });
+
+annexuresApi.get(
+  '/annexure-types/:id/rows',
+  {
+    auth: 'user',
+    can: ['annexure_config.view', 'batches.view', 'financial_config.view', 'milestone_config.view'],
+    summary: 'The table of an Annexure as its Word file has it (table: null while none was uploaded), each row with the payment terms of its own in use',
+    params: idParams,
+    notFound: 'Annexure type not found',
+  },
+  async (c) => ok(c.res, await annexureRowsService.get(c.params.id)),
+);
+
+annexuresApi.post(
+  '/annexure-types/:id/table',
+  {
+    auth: 'user',
+    can: 'annexure_config.configure',
+    summary: 'Takes the table of the Annexure from its Word file, in place of the one before. A row with the same number and programme keeps its payment terms; gone: the rows with payment terms that are not in this file',
+    params: idParams,
+    notFound: 'Annexure type not found',
+    multipart: { receive: upload.single('file'), description: 'Field: `file` (the Annexure as .docx)' },
+  },
+  async (c) => {
+    if (!c.req.file) throw AppError.validation([{ field: 'file', message: 'Choose the Word file of the Annexure' }]);
+    const r = await annexureRowsService.upload(by(c), c.params.id, c.req.file);
+    const n = r.rows.filter((x) => x.kind === 'COURSE').length;
+    ok(c.res, r, `The Annexure table is taken over: ${n} ${n === 1 ? 'row' : 'rows'}.`);
+  },
+);
+
+annexuresApi.put(
+  '/annexure-rows/:id/payment-terms',
+  {
+    auth: 'user',
+    can: 'milestone_config.activate',
+    summary: 'Sets the payment terms of one row (any conditions, together 100%), in use at once for batches configured from now on; needs milestone_config.configure too. Batches already configured keep theirs',
+    params: idParams,
+    notFound: 'This row is not in the Annexure any more',
+    body: z.object({ items: z.array(item).min(1, 'Add at least one payment').max(20) }).strict(),
+  },
+  async (c) => {
+    if (!can(userOf(c.res), 'milestone_config.configure')) throw AppError.forbidden();
+    const r = await annexureRowsService.saveTerms(by(c), c.params.id, c.body.items as MilestoneTerms[]);
+    await followUp(by(c));
+    ok(c.res, r, `Payment terms of Sr. No. ${r.sr_no} saved.`);
+  },
+);
+
+annexuresApi.delete(
+  '/annexure-rows/:id/payment-terms',
+  {
+    auth: 'user',
+    can: 'milestone_config.activate',
+    summary: 'Takes a row back to the payment terms of the whole Annexure; needs milestone_config.configure too',
+    params: idParams,
+    notFound: 'This row is not in the Annexure any more',
+  },
+  async (c) => {
+    if (!can(userOf(c.res), 'milestone_config.configure')) throw AppError.forbidden();
+    const r = await annexureRowsService.removeTerms(by(c), c.params.id);
+    ok(c.res, r, `Sr. No. ${r.sr_no} follows the payment terms of the whole Annexure again.`);
   },
 );

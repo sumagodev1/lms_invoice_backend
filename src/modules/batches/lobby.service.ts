@@ -7,6 +7,7 @@ import { clientOrderSql, orderFallbacks, pickOrder, type OrderFrom } from './eng
 import { pageMeta } from '../../http/respond';
 import { audit } from '../../lib/audit';
 import { batchText } from '../../lib/format';
+import { checkRow } from '../config/annexure-rows.service';
 import { checkFee, checkMilestoneSet, type FeeInput } from '../config/financial.service';
 import { needsOf, WAITING_COLUMNS, type Need, type WaitingBatch } from './start';
 
@@ -65,7 +66,7 @@ const FROM = `FROM batches b LEFT JOIN programs p ON p.id = b.program_id LEFT JO
   LEFT JOIN LATERAL (SELECT s.revision, s.terms, s.created_at, s.created_by FROM batch_financial_snapshots s WHERE s.batch_id = b.id ORDER BY s.revision DESC LIMIT 1) s ON true
   LEFT JOIN users su ON su.id = s.created_by LEFT JOIN users cu ON cu.id = b.configured_by`;
 /* by: the system starts a batch once a person has configured it (Q-65), so its first terms have no user: that person is named. */
-const TERMS = `CASE WHEN s.revision IS NOT NULL THEN json_build_object('revision', s.revision, 'at', s.created_at, 'by', coalesce(su.name, cu.name), 'annexure_name', t.name,
+const TERMS = `CASE WHEN s.revision IS NOT NULL THEN json_build_object('revision', s.revision, 'at', s.created_at, 'by', coalesce(su.name, cu.name), 'annexure_name', t.name, 'annexure_row', s.terms->'annexure_row',
     'own_fee', coalesce((s.terms#>>'{financial,own_fee}')::boolean, false), 'fee_per_student', s.terms#>>'{financial,fee_per_student}', 'fee_includes_gst', s.terms#>'{financial,fee_includes_gst}', 'pricing_method', s.terms#>>'{financial,pricing_method}',
     'billing_units', s.terms#>>'{financial,billing_units}', 'tax_treatment', s.terms#>>'{financial,tax_treatment}', 'gst_rate', s.terms#>>'{financial,gst_rate}',
     'milestones', (SELECT coalesce(json_agg(json_build_object('code', m.code, 'percentage', m.percentage::text, 'status', m.status,
@@ -127,14 +128,24 @@ export const lobbyService = {
    * Q-65: a person configures this started batch: its Annexure and fee, asked for every batch, and its engagement order (saved
    * before). A fee other than the one of its course under that Annexure is kept for this batch alone (configured_fee) until it starts. It then goes on by itself like any other (modules/batches/start.ts); the batches of its course wait for their own.
    */
-  async configure(who: By, id: string, { annexure_type_id, fee }: { annexure_type_id?: string; fee?: FeeInput & { milestone_config_set_id: string | null } } = {}) {
+  async configure(who: By, id: string, { annexure_type_id, annexure_row_id, fee }: { annexure_type_id?: string; annexure_row_id?: string | null; fee?: FeeInput & { milestone_config_set_id: string | null } } = {}) {
     return transaction(async (tx) => {
-      const b = await one<{ name: string | null; external_code: string | null; status: string; source: string; configured_at: Date | null; course_id: string | null; start_date: string | null; annexure_type_id: string | null }>(
-        'SELECT name, external_code, status, source, configured_at, course_id, start_date, annexure_type_id FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE',
+      const b = await one<{ name: string | null; external_code: string | null; status: string; source: string; configured_at: Date | null; course_id: string | null; start_date: string | null; annexure_type_id: string | null; annexure_row_id: string | null; started: boolean }>(
+        `SELECT name, external_code, status, source, configured_at, course_id, start_date, annexure_type_id, annexure_row_id, ${hasTerms('b')} AS started FROM batches b WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
         [id],
         tx,
       );
       if (!b) throw AppError.notFound('Batch not found');
+      /* An approved batch whose milestones have not started gets only its row here, before its course gets the fee. */
+      if (b.status === 'APPROVED' && !b.started && annexure_row_id && !fee) {
+        if (annexure_type_id !== b.annexure_type_id) throw AppError.validation([{ field: 'body.annexure_type_id', message: 'Choose the Annexure of this batch' }]);
+        await checkRow(tx, b.annexure_type_id!, annexure_row_id);
+        if (annexure_row_id !== b.annexure_row_id) {
+          await tx.query('UPDATE batches SET annexure_row_id = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [id, annexure_row_id, who.id]);
+          await audit(tx, who, { action: 'batch.configure', entity: 'batch', recordId: id, before: { annexure_row_id: b.annexure_row_id }, after: { annexure_row_id }, reason: 'Configured in Started Courses' });
+        }
+        return { name: batchText(b, 'The batch') };
+      }
       if (b.status !== 'DRAFT' || b.source !== 'API') throw AppError.state('Only a started batch that waits for its approval is configured here.');
       if (!b.configured_at) {
         const annexure = annexure_type_id ?? b.annexure_type_id;
@@ -142,6 +153,8 @@ export const lobbyService = {
           if (!(await one('SELECT 1 FROM annexure_types WHERE id = $1 AND is_active', [annexure_type_id], tx))) throw AppError.validation([{ field: 'body.annexure_type_id', message: 'Choose an Annexure that is in use' }]);
           await tx.query(`UPDATE batches SET annexure_type_id = $2, field_sources = field_sources || '{"annexure_type_id": "MANUAL"}'::jsonb WHERE id = $1`, [id, annexure_type_id]);
         }
+        /* The row of the Annexure it follows: its payment terms, when it has its own. */
+        if (annexure_row_id) await checkRow(tx, annexure!, annexure_row_id);
         let own: OwnFee | null = null;
         if (fee) {
           if (!b.course_id || !b.start_date) throw AppError.state('The course and the start date of this batch are needed first.');
@@ -162,11 +175,11 @@ export const lobbyService = {
             ofCourse.milestone_config_set_id === entered.milestone_config_set_id;
           if (!same) own = entered;
         }
-        await tx.query('UPDATE batches SET configured_at = now(), configured_by = $2, configured_fee = $3::jsonb, updated_at = now(), updated_by = $2 WHERE id = $1', [id, who.id, own && json(own)]);
+        await tx.query('UPDATE batches SET configured_at = now(), configured_by = $2, configured_fee = $3::jsonb, annexure_row_id = $4, updated_at = now(), updated_by = $2 WHERE id = $1', [id, who.id, own && json(own), annexure_row_id ?? null]);
         await audit(tx, who, {
           action: 'batch.configure', entity: 'batch', recordId: id,
           before: { configured_at: null, ...(annexure !== b.annexure_type_id ? { annexure_type_id: b.annexure_type_id } : {}) },
-          after: { configured: true, ...(annexure !== b.annexure_type_id ? { annexure_type_id: annexure } : {}), ...(own ? { fee_for_this_batch_only: true, ...own } : {}) },
+          after: { configured: true, ...(annexure !== b.annexure_type_id ? { annexure_type_id: annexure } : {}), ...(annexure_row_id ? { annexure_row_id } : {}), ...(own ? { fee_for_this_batch_only: true, ...own } : {}) },
           reason: 'Configured in Started Courses',
         });
       }

@@ -47,9 +47,9 @@ const DEFAULTS: Settings = {
   invoice_terms: null,
   invoice_footer: null,
   invoice_programme: '{COURSE} ({ANNEXURE}) – {DURATION}',
-  invoice_basis:
-    'Basis: {PERCENTAGE}% of the total programme value of Batch {BATCH} ({QUANTITY} candidates x Rs. {RATE} excl. GST; Rs. {RATE_WITH_GST} incl. GST per {UNIT}), payable on {MILESTONE} as per the MoU and the {ANNEXURE} financial bid.',
-  invoice_declaration: 'We declare that this invoice shows the actual price of the services described and that all particulars are true and correct.',
+  /* Neither is on the sample of 2027-01-01: printed only when somebody enters them. */
+  invoice_basis: null,
+  invoice_declaration: null,
   payment_modes: ['NEFT', 'RTGS', 'IMPS', 'UPI', 'CHEQUE', 'DEMAND_DRAFT', 'OTHER'],
 };
 

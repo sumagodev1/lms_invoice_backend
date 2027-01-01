@@ -29,7 +29,7 @@ const milestone = (sequence: number, eligibility_type: string, percentage: strin
 describe('the wording on the invoice', () => {
   const values = {
     PROGRAM: 'P', COURSE: 'Web – Basics', CENTRE: null, BATCH: 'B1', ANNEXURE: 'Annexure 1', MILESTONE_NO: '1', MILESTONE_CODE: 'M1', MILESTONE: 'Start',
-    MILESTONE_DESCRIPTION: null, PERCENTAGE: '50', DURATION: '3 months',
+    MILESTONE_DESCRIPTION: null, PERCENTAGE: '50', DURATION: '3 months', INSTALMENT: '1st', CONDITION: 'commencement',
   };
   it('fills the placeholders and leaves out a part without a value', () => {
     const usual = '{PROGRAM} – {COURSE} – Batch {BATCH} – {ANNEXURE} – Milestone {MILESTONE_NO} ({MILESTONE}) – Duration {DURATION}';
@@ -215,7 +215,7 @@ describe('the wording and the invoices', () => {
     };
     const textOf = async (id: string) => (await t.as('user').get(`/invoices/${id}`)).body.data.content.line.description as string;
     const first = await issue(m1!.id);
-    expect(await textOf(first)).toMatch(/ – Batch WORDS-1 – Annexure 1 – Milestone 1 \(Training Commencement\) – Duration 3 months$/);
+    expect(await textOf(first)).toMatch(/ – Batch WORDS-1 – Annexure-I – Milestone 1 \(Training Commencement\) – Duration Three Months$/);
 
     expect((await save(a1, { invoice_description: 'Training services, {PERCENTAGE}% on {MILESTONE} – {BATCH} – {MILESTONE_DESCRIPTION}' })).status).toBe(200);
     const second = await issue(m2!.id);

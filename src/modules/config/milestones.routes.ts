@@ -19,7 +19,7 @@ const dateValue = z
   .optional()
   .default(null);
 
-const item = z
+export const item = z
   .object({
     sequence: z.number().int().min(1).max(20),
     code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_]{1,10}$/, 'Code: up to 10 capital letters, digits or _'),

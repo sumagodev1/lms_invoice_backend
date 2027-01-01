@@ -2,8 +2,11 @@ import type { InvoiceContent } from '../domain/invoice';
 import { displayDate, inr } from '../lib/format';
 import { fitSize, INK, MUTED, openDoc, type Doc } from './kit';
 
+/* The signature as the invoice was issued with it: since the sample of 2027-01-01 with room for the seal above it. */
+export const signature = (c: InvoiceContent) => (c.format === 3 ? { text: 'Authorised Signatory', room: 98 } : { text: 'Authorised Signatory (Signature & Seal)', room: 18 });
+
 /*
- * The tax invoice, laid out as the client's sample of 2026-12-21: the logo across the top over a red rule, TAX INVOICE, the
+ * The tax invoice, laid out as the client's samples of 2026-12-21 and 2027-01-01: the logo across the top over a red rule, TAX INVOICE, the
  * references in a shaded table, supplier and recipient side by side, the amounts with their GST, the amount in words, the basis,
  * the bank details, the documents enclosed, the declaration and the signature; the seller's address at the foot of each page.
  * Measures in points from the sample (A4, margins 2 cm at the sides). The sample is set in Calibri, which may not be shipped with
@@ -23,8 +26,9 @@ const HEAD_FILL = '#D9E2F3';
 const LABEL_FILL = '#EEF2F9';
 const RED = '#C00000';
 const BORDER = 0.5;
+const LINE = '#7F7F7F';
 const PX = 5.4;
-const PY = 1.8;
+const PY = 2.8;
 
 type Para = { text: string; bold?: boolean };
 interface Cell {
@@ -73,7 +77,7 @@ function row(doc: Doc, y: number, cells: Cell[]): number {
       doc.font(p.bold ? 'B' : 'R').fontSize(sizeOf(doc, c, p)).fillColor(INK).text(p.text, x + PX, at, { width: c.w - PX * 2, align: c.align ?? 'left', lineGap: -0.5 });
       at = doc.y;
     }
-    doc.lineWidth(BORDER).strokeColor(INK).rect(x, top, c.w, h).stroke();
+    doc.lineWidth(BORDER).strokeColor(LINE).rect(x, top, c.w, h).stroke();
     x += c.w;
   }
   return top + h;
@@ -219,7 +223,8 @@ function body(doc: Doc, c: InvoiceContent) {
 
   /* The signature, kept together. */
   const signer = [s.signatory_name, s.signatory_designation].filter(Boolean).join(', ');
-  if (y + 60 > PAGE_H - MARGINS.bottom) {
+  const sign = signature(c);
+  if (y + 42 + sign.room > PAGE_H - MARGINS.bottom) {
     doc.addPage();
     y = MARGINS.top;
   }
@@ -227,8 +232,8 @@ function body(doc: Doc, c: InvoiceContent) {
   const name = Math.min(W - lead, doc.font('B').fontSize(N).widthOfString(s.name));
   doc.font('R').fontSize(N).fillColor(INK).text('For ', L + W - lead - name, y, { lineBreak: false });
   doc.font('B').text(s.name, L + W - name, y, { width: name, lineBreak: false, ellipsis: true });
-  y += 12 + 18;
-  doc.font('B').fontSize(N).text('Authorised Signatory (Signature & Seal)', L, y, { width: W, align: 'right' });
+  y += 12 + sign.room;
+  doc.font('B').fontSize(N).text(sign.text, L, y, { width: W, align: 'right' });
   if (signer) doc.font('R').fontSize(S).text(signer, L, doc.y, { width: W, align: 'right' });
 }
 

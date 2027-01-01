@@ -36,13 +36,13 @@ lobbyApi.post(
   {
     auth: 'user',
     can: 'financial_config.configure',
-    summary: 'Configures this started batch alone (OPEN_QUESTIONS Q-65): to its Annexure and fee (with the payment terms chosen, else those that usually apply). A fee other than that of its course under that Annexure is of this batch alone, and needs financial_config.activate; without a fee it takes the one of its course. It starts as soon as nothing else is missing',
+    summary: 'Configures this started batch alone (OPEN_QUESTIONS Q-65): to its Annexure, the row of its table it follows (without one, the terms of the whole Annexure) and its fee (with the payment terms chosen, else those that usually apply). A fee other than that of its course under that Annexure is of this batch alone, and needs financial_config.activate; without a fee it takes the one of its course. It starts as soon as nothing else is missing. An approved batch that has not started gets only its row here',
     params: idParams,
     notFound: 'Batch not found',
     body: z
-      .object({ annexure_type_id: uuid.optional(), fee: oneBatchFee.extend({ pricing_method: z.enum(['PER_CANDIDATE', 'PER_MONTH', 'PER_DAY']).default('PER_CANDIDATE'), milestone_config_set_id: uuid.nullable().default(null) }).optional() })
+      .object({ annexure_type_id: uuid.optional(), annexure_row_id: uuid.nullable().optional(), fee: oneBatchFee.extend({ pricing_method: z.enum(['PER_CANDIDATE', 'PER_MONTH', 'PER_DAY']).default('PER_CANDIDATE'), milestone_config_set_id: uuid.nullable().default(null) }).optional() })
       .strict()
-      .refine((b) => !b.fee || b.annexure_type_id, { path: ['annexure_type_id'], message: 'Choose the Annexure' }),
+      .refine((b) => !(b.fee || b.annexure_row_id) || b.annexure_type_id, { path: ['annexure_type_id'], message: 'Choose the Annexure' }),
   },
   async (c) => {
     if (c.body.fee && !can(userOf(c.res), 'financial_config.activate')) throw AppError.forbidden();

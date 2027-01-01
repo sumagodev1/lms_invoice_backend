@@ -10,6 +10,7 @@ import { receivedSql } from '../../modules/invoices/received';
 import { getSettings, type Settings } from '../../modules/settings/settings';
 import { workflowOf } from '../invoicing';
 import type { AnnexureRules } from '../invoicing/rules';
+import { STANDARD_RULES } from '../invoicing/standard';
 import { expectedDate, onBatchEnd } from './dates';
 import { commonBlockers, deriveStatus, type InvoiceSummary } from './status';
 import type { MilestoneTerms, PlacementState } from './types';
@@ -33,6 +34,8 @@ interface BatchRow {
   start_date: string | null;
   end_date: string | null;
   annexure_type_id: string | null;
+  /* The row of the Annexure table it follows; null: the terms of the whole Annexure. */
+  annexure_row_id: string | null;
   /* Entered when the batch was configured, when it is not the fee of its course. */
   configured_fee?: OwnFee | null;
 }
@@ -59,6 +62,8 @@ export interface Terms {
     /* Only with own_fee, when the payment terms were chosen for this batch: a set, or null = those that usually apply. */
     milestone_config_set_id?: string | null;
   };
+  /* The row of the Annexure table it follows (Q-80). Missing: none. */
+  annexure_row?: { id: string; sr_no: string; programme: string; duration: string | null };
   milestone_set: { id: string; name: string; version: number; effective_from: string; effective_to: string | null };
   milestones: MilestoneTerms[];
 }
@@ -81,8 +86,9 @@ const ITEM_COLUMNS = `sequence, code, name, description, percentage, eligibility
   not_payable_after_days, payment_terms_days`;
 
 /* The terms of a batch field by field, for the audit log: what was changed can be read there without comparing two whole sets. */
-const termFields = ({ annexure, financial: f, milestone_set, milestones }: Terms) => ({
+const termFields = ({ annexure, annexure_row: row, financial: f, milestone_set, milestones }: Terms) => ({
   annexure: annexure.name,
+  annexure_row: row ? `Sr. No. ${row.sr_no}, ${row.programme}` : null,
   fee_per_student: f.fee_per_student,
   fee_for_this_batch_only: Boolean(f.own_fee),
   pricing_method: f.pricing_method,
@@ -98,7 +104,7 @@ const termFields = ({ annexure, financial: f, milestone_set, milestones }: Terms
 
 const lockBatch = (db: Db, id: string) =>
   one<BatchRow>(
-    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id, configured_fee
+    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id, annexure_row_id, configured_fee
      FROM batches WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
     [id],
     db,
@@ -136,7 +142,14 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
     : ofCourse;
   if (!fin) return { problem: 'NO_FINANCIAL_CONFIG' };
   const effective = `status = 'ACTIVE' AND effective_from <= $2::date AND (effective_to IS NULL OR effective_to >= $2::date)`;
-  const set = fin.milestone_config_set_id
+  /* The terms of the row it follows come before all others; a row without its own has those of the Annexure. */
+  const row = b.annexure_row_id
+    ? await one<NonNullable<Terms['annexure_row']>>('SELECT id, sr_no, programme, duration FROM annexure_rows WHERE id = $1 AND annexure_type_id = $2', [b.annexure_row_id, b.annexure_type_id], db)
+    : null;
+  const ofRow = row
+    ? await one<Terms['milestone_set']>("SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets WHERE annexure_row_id = $1 AND status = 'ACTIVE'", [row.id], db)
+    : null;
+  const set = ofRow ?? (fin.milestone_config_set_id
     ? await one<Terms['milestone_set']>(
         `SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets WHERE id = $1 AND annexure_type_id = $3 AND ${effective}`,
         [fin.milestone_config_set_id, b.start_date, b.annexure_type_id],
@@ -145,12 +158,12 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
     : /* The most specific active set: of the course, else of the program, else of the whole Annexure. */
       await one<Terms['milestone_set']>(
         `SELECT id, name, version, effective_from, effective_to FROM milestone_config_sets
-         WHERE annexure_type_id = $1 AND ${effective}
+         WHERE annexure_type_id = $1 AND annexure_row_id IS NULL AND ${effective}
            AND (course_id = $3 OR (course_id IS NULL AND program_id = $4) OR (course_id IS NULL AND program_id IS NULL))
          ORDER BY (course_id IS NOT NULL) DESC, (program_id IS NOT NULL) DESC, effective_from DESC LIMIT 1`,
         [b.annexure_type_id, b.start_date, b.course_id, b.program_id],
         db,
-      );
+      ));
   if (!set) return { problem: fin.milestone_config_set_id ? 'PINNED_SET_NOT_ACTIVE' : 'NO_MILESTONE_CONFIG' };
   const milestones = await rows<MilestoneTerms>(
     `SELECT ${ITEM_COLUMNS} FROM milestone_config_items WHERE set_id = $1 ORDER BY sequence`,
@@ -158,6 +171,8 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
     db,
   );
   const annexure = (await one<Terms['annexure']>('SELECT id, code, name, workflow, rules FROM annexure_types WHERE id = $1', [b.annexure_type_id], db))!;
+  /* The terms of a row may have every condition: its milestones go by that, in the service of their Annexure. */
+  if (ofRow) annexure.rules = STANDARD_RULES;
   const program = (await one<Terms['program']>('SELECT id, name FROM programs WHERE id = $1', [b.program_id], db))!;
   const course = (await one<Terms['course']>(
     'SELECT id, name, code, category, duration_value, duration_unit FROM courses WHERE id = $1',
@@ -166,7 +181,7 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
   ))!;
   const { milestone_config_set_id: pinned, ...rest } = fin;
   const financial = own && own.milestone_config_set_id !== undefined ? { ...rest, milestone_config_set_id: pinned } : rest;
-  return { terms: { annexure, program, course, financial, milestone_set: set, milestones } };
+  return { terms: { annexure, ...(row ? { annexure_row: row } : {}), program, course, financial, milestone_set: set, milestones } };
 }
 
 /* Q-1: the approved candidates once there are any, else the batch quantity. */
@@ -371,7 +386,7 @@ export const placementState = (db: Db, batchId: string) =>
  */
 export async function refreshBatch(db: Db, batchId: string, when: string = today()): Promise<number> {
   const b = await one<BatchRow & { external_ended_at: Date | null; end_from: string | null }>(
-    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id,
+    `SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id, annexure_row_id,
             external_ended_at, ${endFromSql('batches')} AS end_from
      FROM batches WHERE id = $1 FOR UPDATE`,
     [batchId],

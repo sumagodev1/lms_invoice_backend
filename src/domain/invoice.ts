@@ -3,7 +3,7 @@ import { dec, money } from '../lib/money';
 import { taxBreakup, valuePerStudent, type TaxBreakup } from './invoicing/calculation';
 import { renderBasis } from './invoicing/rules';
 import { workflowOf } from './invoicing';
-import { durationText, type InvoiceLine } from './invoicing/workflow';
+import { annexureText, asDuration, durationText, type InvoiceLine } from './invoicing/workflow';
 import type { Terms } from './milestones/engine';
 import type { MilestoneTerms } from './milestones/types';
 
@@ -85,10 +85,11 @@ export interface LineValues {
 }
 export interface InvoiceContent {
   /*
-   * 2: laid out as the client's sample of 2026-12-21, in tables. Missing on the invoices issued before, which are shown as they
+   * 2: laid out as the client's sample of 2026-12-21, in tables; 3: as that of 2027-01-01, with room for the seal and without the
+   * basis, the documents enclosed and the declaration, unless entered in the settings. Missing on the invoices issued before, which are shown as they
    * were printed. The fields marked "format 2" are missing on them too.
    */
-  format?: 2;
+  format?: 2 | 3;
   title: string;
   invoice_number: string;
   invoice_date: string;
@@ -145,15 +146,17 @@ export function buildInvoiceContent(i: {
   declaration: string | null;
 }): InvoiceContent {
   const t = i.terms;
+  const row = t.annexure_row;
   const workflow = workflowOf(t.annexure);
   const wording = {
     program: t.program.name,
     course: t.course.name,
     batch: batchId(i.batch),
     centre: i.batch.centre_name ?? null,
-    annexure: t.annexure.name,
+    annexure: annexureText(t.annexure.name),
     milestone: i.milestone,
-    duration: durationText(t.course.duration_value, t.course.duration_unit),
+    /* The row of the Annexure says how long the programme is. */
+    duration: (row?.duration && asDuration(row.duration)) || durationText(t.course.duration_value, t.course.duration_unit),
   };
   const description = workflow.describe(i.descriptionFormat, wording);
   const line = workflow.invoiceLine({ financial: t.financial, milestone: i.milestone, quantity: i.milestone.invoice_quantity, description });
@@ -176,7 +179,7 @@ export function buildInvoiceContent(i: {
         RATE_WITH_GST: rupees(values.unit_price_incl),
         UNIT: UNITS[line.pricing_method] ?? 'unit',
         MILESTONE: i.milestone.name,
-        ANNEXURE: t.annexure.name,
+        ANNEXURE: annexureText(t.annexure.name),
         COURSE: t.course.name,
         PROGRAM: t.program.name,
       }) || null
@@ -190,7 +193,7 @@ export function buildInvoiceContent(i: {
           ? 'GST not applicable.'
           : null;
   return {
-    format: 2,
+    format: 3,
     title: 'TAX INVOICE',
     invoice_number: i.number,
     invoice_date: i.date,
@@ -222,9 +225,11 @@ export function buildInvoiceContent(i: {
     terms_and_conditions: i.termsAndConditions,
     footer_text: i.footer,
     replaces: i.replaces,
-    programme: workflow.describe(i.programmeFormat, wording),
+    /* As the sample: (Annexure-I, Sr. No. 7). */
+    programme: workflow.describe(i.programmeFormat, row ? { ...wording, annexure: `${wording.annexure}, Sr. No. ${row.sr_no}` } : wording),
     basis,
-    documents: i.milestone.required_documents.map((d) => d.label),
+    /* Not printed since the sample of 2027-01-01; kept for the invoices that were issued with them. */
+    documents: [],
     declaration: i.declaration,
   };
 }

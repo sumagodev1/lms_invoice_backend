@@ -44,6 +44,8 @@ export const DESCRIPTION_FIELDS = {
   MILESTONE_DESCRIPTION: 'Description of the milestone',
   PERCENTAGE: 'Share of the fee (%)',
   DURATION: 'Course duration',
+  INSTALMENT: 'Which instalment: 1st, 2nd',
+  CONDITION: 'What makes it payable: commencement, completion',
 } as const;
 export type DescriptionField = keyof typeof DESCRIPTION_FIELDS;
 

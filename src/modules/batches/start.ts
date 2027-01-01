@@ -53,6 +53,7 @@ export interface WaitingBatch {
   start_date: string | null;
   end_date: string | null;
   annexure_type_id: string | null;
+  annexure_row_id: string | null;
   external_course: { id: string | null; code: string | null; name: string | null } | null;
   students_from: string | null;
   source: string;
@@ -60,7 +61,7 @@ export interface WaitingBatch {
   configured_fee: OwnFee | null;
 }
 export const WAITING_COLUMNS = `b.id, b.external_code, b.status, b.program_id, b.course_id, b.name, b.batch_quantity, b.approved_quantity, b.start_date, b.end_date,
-  b.annexure_type_id, b.external_course, ${studentsFromSql('b')} AS students_from, b.source, b.configured_at, b.configured_fee`;
+  b.annexure_type_id, b.annexure_row_id, b.external_course, ${studentsFromSql('b')} AS students_from, b.source, b.configured_at, b.configured_fee`;
 
 export async function needsOf(db: Db, b: WaitingBatch): Promise<Need[]> {
   const out: Need[] = [];

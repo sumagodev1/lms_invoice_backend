@@ -2,7 +2,7 @@ import { displayDate } from '../../lib/format';
 import { dec, money, percentOf, type Amount, type Dec } from '../../lib/money';
 import { valuePerStudent, type RateTerms } from './calculation';
 import { renderDescription, type AnnexureRules } from './rules';
-import { TYPE_LABEL, type EligibilityContext, type MilestoneTerms } from '../milestones/types';
+import { TYPE_LABEL, type EligibilityContext, type EligibilityType, type MilestoneTerms } from '../milestones/types';
 
 /*
  * What an Annexure's invoice-generation service provides (PRD §7.6). Annexure 1 and 2 each have their
@@ -112,6 +112,17 @@ export function structureProblems(label: string, rules: AnnexureRules, items: Mi
   return out;
 }
 
+/* What makes an instalment payable, as the sample says it: "1st instalment (50%) on commencement". A custom one by its own name. */
+const CONDITION: Record<Exclude<EligibilityType, 'CUSTOM'>, string> = {
+  COMMENCEMENT: 'commencement',
+  MID_COURSE: 'mid-course',
+  COMPLETION: 'completion',
+  COMPLETION_CERTIFICATION: 'completion and certification',
+  ASSESSMENT: 'assessment',
+  PLACEMENT: 'placement',
+};
+const ordinal = (n: number): string => `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] ?? 'th')}`;
+
 /* Shared: an invoice text in the configured wording, from the batch's own terms. */
 export const describeWith = (format: string, d: DescriptionInput): string =>
   renderDescription(format, {
@@ -126,6 +137,8 @@ export const describeWith = (format: string, d: DescriptionInput): string =>
     MILESTONE_DESCRIPTION: d.milestone.description,
     PERCENTAGE: dec(d.milestone.percentage).toString(),
     DURATION: d.duration,
+    INSTALMENT: ordinal(d.milestone.sequence),
+    CONDITION: d.milestone.eligibility_type === 'CUSTOM' ? d.milestone.name : CONDITION[d.milestone.eligibility_type],
   });
 
 /*
@@ -148,5 +161,17 @@ export function milestoneLine(label: string, rules: AnnexureRules, i: LineInput)
   };
 }
 
+/* As the sample prints it: "One Month", "Three Months"; above twelve in digits. */
+const COUNT = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve'];
 export const durationText = (value: number | null, unit: string | null): string | null =>
-  value && unit ? `${value} ${unit.toLowerCase().replace(/s$/, value === 1 ? '' : 's')}` : null;
+  value && unit ? `${COUNT[value] ?? value} ${unit[0]!.toUpperCase()}${unit.slice(1).toLowerCase().replace(/s$/, value === 1 ? '' : 's')}` : null;
+
+/* "3 Months", as an Annexure file writes it, in the same way; any other text as it is. */
+export const asDuration = (text: string): string => {
+  const m = /^(\d{1,4}) (day|week|month|year)s?$/i.exec(text.trim());
+  return m ? durationText(Number(m[1]), `${m[2]}s`)! : text.trim();
+};
+
+/* "Annexure 1" as the bid and the sample write it, "Annexure-I"; any other name as it is. */
+const ROMAN = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+export const annexureText = (name: string): string => name.replace(/^Annexure (\d+)$/, (all, n: string) => (ROMAN[Number(n)] ? `Annexure-${ROMAN[Number(n)]}` : all));

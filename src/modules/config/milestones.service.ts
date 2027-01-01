@@ -1,6 +1,7 @@
 import { json, one, rows, transaction, type Db } from '../../db/database';
 import { workflowOf } from '../../domain/invoicing';
 import type { AnnexureRules, AnnexureSource } from '../../domain/invoicing/rules';
+import { STANDARD_RULES } from '../../domain/invoicing/standard';
 import type { MilestoneTerms } from '../../domain/milestones/types';
 import type { By } from '../../http/api';
 import { AppError } from '../../http/errors';
@@ -36,6 +37,8 @@ interface SetRow {
   program_name: string | null;
   course_id: string | null;
   course_name: string | null;
+  /* Payment terms of one row of the Annexure table (annexure-rows.service.ts), which only that changes. */
+  annexure_row_id: string | null;
   name: string;
   version: number;
   effective_from: string;
@@ -51,7 +54,7 @@ interface SetRow {
 }
 
 const SELECT = `SELECT s.id, s.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name, t.workflow, t.rules AS annexure_rules,
-    s.program_id, p.name AS program_name, s.course_id, c.name AS course_name, s.name, s.version, s.effective_from, s.effective_to,
+    s.program_id, p.name AS program_name, s.course_id, c.name AS course_name, s.annexure_row_id, s.name, s.version, s.effective_from, s.effective_to,
     s.status, s.activated_at, s.notes,
     coalesce((SELECT sum(i.percentage) FROM milestone_config_items i WHERE i.set_id = s.id), 0)::numeric(7,2)::text AS total_percentage,
     coalesce((SELECT json_agg(json_build_object(
@@ -68,6 +71,9 @@ const SELECT = `SELECT s.id, s.annexure_type_id, t.code AS annexure_code, t.name
   JOIN annexure_types t ON t.id = s.annexure_type_id
   LEFT JOIN programs p ON p.id = s.program_id
   LEFT JOIN courses c ON c.id = s.course_id`;
+
+/* The terms of one row may use every condition, in any order (Q-80): the rules of the Annexure are for its general terms. */
+export const rowSource = (name: string): AnnexureSource => ({ workflow: 'STANDARD', name, rules: STANDARD_RULES });
 
 /* Everything that stops a set from being activated (PRD §6.5 plus the Annexure service's own rules). */
 export function setProblems(annexure: AnnexureSource, items: MilestoneTerms[]): string[] {
@@ -89,7 +95,7 @@ export function setProblems(annexure: AnnexureSource, items: MilestoneTerms[]): 
 }
 
 /* Item-level checks that the database also enforces, answered as field errors. */
-function itemErrors(items: MilestoneTerms[]) {
+export function itemErrors(items: MilestoneTerms[]) {
   const errors: { field: string; message: string }[] = [];
   const first = Math.min(...items.map((i) => i.sequence));
   items.forEach((i, n) => {
@@ -114,7 +120,7 @@ function itemErrors(items: MilestoneTerms[]) {
 export async function getSet(id: string, db?: Db): Promise<SetRow & { problems: string[] }> {
   const s = await one<SetRow>(`${SELECT} WHERE s.id = $1`, [id], db);
   if (!s) throw AppError.notFound('Milestone configuration not found');
-  return { ...s, problems: setProblems({ workflow: s.workflow, name: s.annexure_name, rules: s.annexure_rules }, s.items) };
+  return { ...s, problems: setProblems(s.annexure_row_id ? rowSource(s.annexure_name) : { workflow: s.workflow, name: s.annexure_name, rules: s.annexure_rules }, s.items) };
 }
 
 async function scope(db: Db, body: Pick<SetInput, 'annexure_type_id' | 'program_id' | 'course_id'>) {
@@ -134,7 +140,7 @@ async function scope(db: Db, body: Pick<SetInput, 'annexure_type_id' | 'program_
   return { programId, courseId: body.course_id ?? null };
 }
 
-async function writeItems(db: Db, setId: string, items: MilestoneTerms[]) {
+export async function writeItems(db: Db, setId: string, items: MilestoneTerms[]) {
   await db.query('DELETE FROM milestone_config_items WHERE set_id = $1', [setId]);
   for (const i of items)
     await db.query(
@@ -162,7 +168,10 @@ const lockDraft = async (db: Db, id: string) => {
   if (s.status !== 'DRAFT') throw AppError.state('Only a draft can be changed. Create a new version instead.');
 };
 
-const scopeSql = `annexure_type_id = $1 AND coalesce(program_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+const notOfRow = (s: SetRow) => {
+  if (s.annexure_row_id) throw AppError.state('These are the payment terms of one row of the Annexure: change them in its table.');
+};
+const scopeSql = `annexure_type_id = $1 AND annexure_row_id IS NULL AND coalesce(program_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
   AND coalesce(course_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce($3::uuid, '00000000-0000-0000-0000-000000000000'::uuid)`;
 
 export interface ScheduleItem {
@@ -208,6 +217,7 @@ async function activateIn(tx: Db, who: By, id: string, supersede: boolean) {
 
 async function newVersionIn(tx: Db, who: By, id: string) {
   const s = await getSet(id, tx);
+  notOfRow(s);
   const version = await nextVersion(tx, s.annexure_type_id, s.program_id, s.course_id);
   const r = (await one<{ id: string }>(
     `INSERT INTO milestone_config_sets (annexure_type_id, program_id, course_id, name, version, effective_from, effective_to, notes, created_by, updated_by)
@@ -223,7 +233,7 @@ async function newVersionIn(tx: Db, who: By, id: string) {
 /* The payment terms of an Annexure for all its courses (the newest active version) as a first draft of another Annexure. */
 export async function copyTerms(tx: Db, who: By, fromAnnexure: string, toAnnexure: string, name: string): Promise<string | null> {
   const from = await one<{ id: string }>(
-    `SELECT id FROM milestone_config_sets WHERE annexure_type_id = $1 AND program_id IS NULL AND course_id IS NULL AND status = 'ACTIVE'
+    `SELECT id FROM milestone_config_sets WHERE annexure_type_id = $1 AND program_id IS NULL AND course_id IS NULL AND annexure_row_id IS NULL AND status = 'ACTIVE'
      ORDER BY version DESC LIMIT 1`,
     [fromAnnexure],
     tx,
@@ -243,14 +253,14 @@ export async function copyTerms(tx: Db, who: By, fromAnnexure: string, toAnnexur
 
 export const milestoneConfigService = {
   list(q: { annexure_type_id?: string; status?: string; course_id?: string; program_id?: string }) {
-    const where: string[] = [];
+    const where: string[] = ['s.annexure_row_id IS NULL'];
     const params: unknown[] = [];
     for (const [col, v] of [['s.annexure_type_id', q.annexure_type_id], ['s.status', q.status], ['s.course_id', q.course_id], ['s.program_id', q.program_id]] as const)
       if (v) {
         params.push(v);
         where.push(`${col} = $${params.length}`);
       }
-    return rows<SetRow>(`${SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY t.code, s.status, s.version DESC`, params);
+    return rows<SetRow>(`${SELECT} WHERE ${where.join(' AND ')} ORDER BY t.code, s.status, s.version DESC`, params);
   },
 
   get: (id: string) => getSet(id),
@@ -297,6 +307,7 @@ export const milestoneConfigService = {
     return transaction(async (tx) => {
       const s = await one<{ status: string }>('SELECT status FROM milestone_config_sets WHERE id = $1 FOR UPDATE', [id], tx);
       if (!s) throw AppError.notFound('Milestone configuration not found');
+      notOfRow(await getSet(id, tx));
       if (s.status !== 'ACTIVE') throw AppError.state('Only an active configuration can be deactivated.');
       await tx.query("UPDATE milestone_config_sets SET status = 'INACTIVE', updated_at = now(), updated_by = $2 WHERE id = $1", [id, who.id]);
       await audit(tx, who, { action: 'milestone_config.deactivate', entity: 'milestone_config', recordId: id, reason, before: { status: 'ACTIVE' }, after: { status: 'INACTIVE' } });

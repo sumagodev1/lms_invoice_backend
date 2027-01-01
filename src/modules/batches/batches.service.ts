@@ -2,6 +2,7 @@ import { database, json, one, rows, transaction, type Db } from '../../db/databa
 import { workflowOf } from '../../domain/invoicing';
 import { needsPlacement } from '../../domain/invoicing/workflow';
 import { lockBatchOf } from '../../domain/locks';
+import { checkRow } from '../config/annexure-rows.service';
 import { checkFee, type FeeInput } from '../config/financial.service';
 import { cancelIn, issueIn, logRegenerated, refreshCounts } from '../invoices/invoices.service';
 import { receivedSql } from '../invoices/received';
@@ -60,6 +61,8 @@ interface BatchRow {
   start_date: string | null;
   end_date: string | null;
   annexure_type_id: string | null;
+  /* The row of the Annexure table it follows; null: the terms of the whole Annexure. */
+  annexure_row_id: string | null;
   annexure_code: string | null;
   annexure_name: string | null;
   client_po_number: string | null;
@@ -100,7 +103,7 @@ interface BatchRow {
 }
 
 const SELECT = `SELECT b.id, b.program_id, p.name AS program_name, b.course_id, c.name AS course_name, c.code AS course_code, b.name,
-    b.batch_quantity, b.approved_quantity, b.start_date, b.end_date, b.annexure_type_id, t.code AS annexure_code, t.name AS annexure_name,
+    b.batch_quantity, b.approved_quantity, b.start_date, b.end_date, b.annexure_type_id, b.annexure_row_id, t.code AS annexure_code, t.name AS annexure_name,
     b.client_po_number, b.client_po_line_item, b.client_po_date, b.engagement_order, b.client_id, cl.name AS client_name, b.status, b.approved_at, ua.name AS approved_by_name, b.cancelled_at, b.cancel_reason, b.source, b.external_id,
     b.field_sources, b.last_synced_at, b.configured_at, b.remarks, b.external_code, b.external_course, b.external_started_at, b.external_ended_at,
     b.centre_id, ce.code AS centre_code, ce.name AS centre_name, ce.district_name,
@@ -163,7 +166,7 @@ export async function getBatch(id: string, db?: Db) {
   let terms_problem: string | null = null;
   if (b.status === 'APPROVED' && !snapshot) {
     const raw = await one<Parameters<typeof resolveTerms>[1]>(
-      'SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id FROM batches WHERE id = $1',
+      'SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id, annexure_row_id FROM batches WHERE id = $1',
       [id],
       db,
     );
@@ -378,7 +381,7 @@ export const batchesService = {
         for (const f of fields) if (!['client_po_number', 'client_po_line_item', 'client_po_date', 'engagement_order', 'client_id', 'remarks'].includes(f) && !(f === 'centre_id' && before.centre_from)) sources[f] = 'MANUAL';
         await tx.query(
           `UPDATE batches SET program_id = $2, course_id = $3, name = $4, batch_quantity = $5, approved_quantity = $6, start_date = $7,
-             end_date = $8, annexure_type_id = $9, client_po_number = $10, remarks = $11, field_sources = $12::jsonb,
+             end_date = $8, annexure_row_id = CASE WHEN annexure_type_id = $9 THEN annexure_row_id END, annexure_type_id = $9, client_po_number = $10, remarks = $11, field_sources = $12::jsonb,
              client_po_line_item = $14, client_id = $15, centre_id = $16, client_po_date = $17, engagement_order = $18, updated_at = now(), updated_by = $13
            WHERE id = $1`,
           [
@@ -393,7 +396,7 @@ export const batchesService = {
         delete d.before.updated_at;
         delete d.after.updated_at;
         /* Another Annexure is a new revision of the terms, which has a row of its own. */
-        if (otherAnnexure) for (const k of ['annexure_type_id', 'annexure_code', 'annexure_name', 'field_sources']) { delete d.before[k]; delete d.after[k]; }
+        if (otherAnnexure) for (const k of ['annexure_type_id', 'annexure_row_id', 'annexure_code', 'annexure_name', 'field_sources']) { delete d.before[k]; delete d.after[k]; }
         if (Object.keys(d.after).length) await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: d.before, after: d.after, reason });
         if (otherAnnexure) {
           const r = await reviseTerms(tx, id, who, reason!);
@@ -467,7 +470,7 @@ export const batchesService = {
    * issued by it is cancelled first; every one is named, so that none is cancelled that the user has not seen. reissue_invoices: the same under the present Annexure, each with a new invoice at
    * once on the new terms (project owner, 2026-12-29).
    */
-  async revise(who: By, id: string, { reason, annexure_type_id, fee, course_fee, engagement_order, cancel_invoices, reissue_invoices }: { reason: string; annexure_type_id?: string; fee?: FeeInput; course_fee?: boolean; engagement_order?: string | null; cancel_invoices?: string[]; reissue_invoices?: string[] }) {
+  async revise(who: By, id: string, { reason, annexure_type_id, annexure_row_id, fee, course_fee, engagement_order, cancel_invoices, reissue_invoices }: { reason: string; annexure_type_id?: string; annexure_row_id?: string | null; fee?: FeeInput; course_fee?: boolean; engagement_order?: string | null; cancel_invoices?: string[]; reissue_invoices?: string[] }) {
     /* The PDFs of invoices issued again: removed when nothing of it is kept. */
     const keys: string[] = [];
     return transaction(async (tx) => {
@@ -476,6 +479,9 @@ export const batchesService = {
       const b = await getBatchRow(id, tx);
       if (!b.snapshot_revision) throw AppError.state('The invoicing of this batch is not configured yet. Configure it in Started Courses.');
       const annexure = annexure_type_id ?? b.annexure_type_id!;
+      /* Under another Annexure its row is chosen anew. */
+      const row = annexure_row_id !== undefined ? annexure_row_id : annexure === b.annexure_type_id ? b.annexure_row_id : null;
+      if (row && row !== b.annexure_row_id) await checkRow(tx, annexure, row);
       const cancelled: string[] = [];
       const again: { id: string; milestone_id: string }[] = [];
       const listed = cancel_invoices ?? reissue_invoices;
@@ -500,7 +506,7 @@ export const batchesService = {
       if (engagement_order !== undefined && engagement_order !== b.engagement_order) {
         await tx.query('UPDATE batches SET engagement_order = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [id, engagement_order, who.id]);
         await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: { engagement_order: b.engagement_order }, after: { engagement_order }, reason });
-        if (annexure === b.annexure_type_id && !fee && !course_fee)
+        if (annexure === b.annexure_type_id && row === b.annexure_row_id && !fee && !course_fee)
           terms = Boolean(
             await one(
               'SELECT 1 FROM batch_milestones m JOIN batch_financial_snapshots s ON s.id = m.snapshot_id WHERE m.id = ANY($1::uuid[]) AND s.revision < (SELECT max(revision) FROM batch_financial_snapshots WHERE batch_id = $2)',
@@ -518,6 +524,7 @@ export const batchesService = {
           [id, annexure, who.id],
         );
       }
+      if (row !== b.annexure_row_id) await tx.query('UPDATE batches SET annexure_row_id = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [id, row, who.id]);
       if (fee) checkFee(fee, b.start_date!);
       if (terms) {
         const r = await reviseTerms(tx, id, who, reason, fee ? { ...fee, bid_reference: fee.bid_reference ?? null } : course_fee ? 'COURSE' : undefined, cancelled);

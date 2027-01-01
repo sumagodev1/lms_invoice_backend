@@ -220,13 +220,12 @@ describe('Annexure 1 invoicing', () => {
       po_reference: 'TEST/PO/0',
     });
     const c = r.body.data.content;
-    expect(c.line.description).toMatch(/– Annexure 1 – Milestone 1 \(Training Commencement\) – Duration 3 months$/);
+    expect(c.line.description).toMatch(/– Annexure-I – Milestone 1 \(Training Commencement\) – Duration Three Months$/);
     expect(c.amount_in_words).toBe('Rupees One Lakh Sixty Five Thousand Two Hundred Only');
-    /* The layout of the client's sample of 2026-12-21: the rate and batch value excluding GST, the programme, basis and declaration. */
-    expect(c).toMatchObject({ format: 2, documents: [], declaration: expect.stringMatching(/^We declare that this invoice shows the actual price/) });
+    /* The layout of the client's samples of 2026-12-21 and 2027-01-01: the rate and batch value excluding GST, the programme; no basis, documents or declaration. */
+    expect(c).toMatchObject({ format: 3, documents: [], basis: null, declaration: null });
     expect(c.line).toMatchObject({ unit_price_excl: '10000.00', unit_price_incl: '11800.00', batch_value: '280000.00' });
-    expect(c.programme).toMatch(/ \(Annexure 1\) – 3 months$/);
-    expect(c.basis).toBe(`Basis: 50% of the total programme value of Batch ${c.batch.name} (28 candidates x Rs. 10,000 excl. GST; Rs. 11,800 incl. GST per candidate), payable on Training Commencement as per the MoU and the Annexure 1 financial bid.`);
+    expect(c.programme).toMatch(/ \(Annexure-I\) – Three Months$/);
     expect(c.seller).toMatchObject({ name: 'Test Vendor Pvt Ltd', gstin: '27AAAAA0000A1Z5', bank_ifsc: 'TEST0000001' });
     expect(c.buyer).toMatchObject({ name: 'Test Client (same state)', vendor_code: 'V-0001' });
 
@@ -338,7 +337,7 @@ describe('Annexure 2 invoicing', () => {
       client_name: 'Test Client (other state)',
     });
     expect(r.body.data.content.po).toMatchObject({ number: '4500000001', source: 'CLIENT', line_item: '10' });
-    expect(r.body.data.content.line.description).toMatch(/– Annexure 2 – Milestone 1 \(Mid-Course\)/);
+    expect(r.body.data.content.line.description).toMatch(/– Annexure-II – Milestone 1 \(Mid-Course\)/);
     expect(r.body.data.content.rate_note).toMatch(/includes GST at 18%/);
     const file = await binary(t.as('user').get(`/invoices/${r.body.data.id}/download`));
     expect((file.body as Buffer).subarray(0, 4).toString()).toBe('%PDF');
