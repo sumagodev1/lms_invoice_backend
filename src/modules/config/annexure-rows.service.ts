@@ -9,7 +9,7 @@ import { itemErrors, setProblems, rowSource, writeItems } from './milestones.ser
 
 /*
  * The table of an Annexure as its Word file has it, and the payment terms of each of its rows (OPEN_QUESTIONS Q-80). The file is the
- * master: the table is never edited here, only uploaded again. The terms of a row are milestone configurations of their own: what is
+ * master: only the rates of a row can be corrected here (each change is logged), the rest by uploading it again. The terms of a row are milestone configurations of their own: what is
  * saved is in use at once for the batches configured from then on, and takes the place of the version before, which stays as history.
  * A batch that is configured keeps the terms it started with.
  */
@@ -43,6 +43,8 @@ interface RowTable {
   uploaded_at: string;
   columns: { label: string; width: number }[];
 }
+/* The columns whose values can be corrected here: rates and amounts, by their heading. */
+const isRate = (label: string) => /\b(rates?|gst|amount|fees?|price|cost|total)\b/i.test(label);
 const keyOf = (r: { sr_no: string | null; programme: string | null }) => `${r.sr_no}|${r.programme?.toLowerCase()}`;
 /* Each under its key; the second with the same number and programme is another one. */
 function numbered<T extends { sr_no: string | null; programme: string | null }>(list: T[]): [string, T][] {
@@ -58,7 +60,8 @@ async function read(annexureId: string, db?: Db) {
   const a = await one<{ row_table: RowTable | null }>('SELECT row_table FROM annexure_types WHERE id = $1', [annexureId], db);
   if (!a) throw AppError.notFound('Annexure type not found');
   const list = a.row_table ? await rows<AnnexureRow>(`${SELECT} WHERE r.annexure_type_id = $1 AND r.removed_at IS NULL ORDER BY r.position`, [annexureId], db) : [];
-  return { table: a.row_table, rows: list };
+  const table = a.row_table && { ...a.row_table, columns: a.row_table.columns.map((c) => ({ ...c, rate: isRate(c.label) })) };
+  return { table, rows: list };
 }
 
 /* A row with its Annexure, locked: two changes of its terms come one after the other. */
@@ -126,6 +129,30 @@ export const annexureRowsService = {
       /* Said to the user: these had payment terms and are not in this file. */
       const gone = before.rows.filter((r) => r.terms && !now.has(r.id)).map((r) => `${r.sr_no}. ${r.programme}`);
       return { ...after, gone };
+    });
+  },
+
+  /* Corrects the rates of a row as the table shows them. They are information: no fee and no invoice is calculated from them (Q-24). */
+  saveRates(who: By, rowId: string, rates: { column: number; value: string }[]) {
+    return transaction(async (tx) => {
+      const r = await lockRow(tx, rowId);
+      const { row_table: table } = (await one<{ row_table: RowTable }>('SELECT row_table FROM annexure_types WHERE id = $1', [r.annexure_type_id], tx))!;
+      const { cells } = await getRow(tx, rowId);
+      const next = [...cells];
+      const before: Record<string, string> = {};
+      const after: Record<string, string> = {};
+      for (const [n, { column, value }] of rates.entries()) {
+        const label = table.columns[column]?.label;
+        if (label === undefined || !isRate(label)) throw AppError.validation([{ field: `body.rates.${n}.column`, message: 'Only the rates of a row can be edited' }]);
+        if (next[column] === value) continue;
+        before[label] = cells[column] ?? '';
+        after[label] = value;
+        next[column] = value;
+      }
+      if (!Object.keys(after).length) throw AppError.state('Nothing to change: the rate is the same as before.');
+      await tx.query('UPDATE annexure_rows SET cells = $2::jsonb, updated_at = now(), updated_by = $3 WHERE id = $1', [rowId, json(next), who.id]);
+      await audit(tx, who, { action: 'annexure_row.rate', entity: 'annexure_row', recordId: rowId, before, after: { annexure: r.annexure_name, sr_no: r.sr_no, programme: r.programme, ...after } });
+      return getRow(tx, rowId);
     });
   },
 

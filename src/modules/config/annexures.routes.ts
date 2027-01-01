@@ -273,6 +273,37 @@ annexuresApi.post(
 );
 
 annexuresApi.put(
+  '/annexure-rows/:id/rates',
+  {
+    auth: 'user',
+    can: 'annexure_config.configure',
+    summary: 'Corrects the rates of one row of the Annexure table (column: its place in the table, from 0; only columns marked rate), kept in the audit log with the old and new value. They are shown only: no fee, batch or invoice changes. A file uploaded later brings its own again',
+    params: idParams,
+    notFound: 'This row is not in the Annexure any more',
+    body: z
+      .object({
+        rates: z
+          .array(
+            z
+              .object({
+                column: z.number().int().min(0).max(100),
+                /* An amount, also with Indian commas, or words such as Not Quoted. */
+                value: text('Rate', 1, 50).refine((v) => /^(\d[\d,]*(\.\d{1,2})?|\D+)$/.test(v), 'Enter an amount such as 1,40,000.00, or words such as Not Quoted'),
+              })
+              .strict(),
+          )
+          .min(1)
+          .max(20),
+      })
+      .strict(),
+  },
+  async (c) => {
+    const r = await annexureRowsService.saveRates(by(c), c.params.id, c.body.rates);
+    ok(c.res, r, `Rate of Sr. No. ${r.sr_no} saved.`);
+  },
+);
+
+annexuresApi.put(
   '/annexure-rows/:id/payment-terms',
   {
     auth: 'user',

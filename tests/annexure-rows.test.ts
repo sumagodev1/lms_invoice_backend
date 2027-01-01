@@ -37,6 +37,30 @@ const pay = (n: number, name: string, percentage: string, eligibility_type: stri
 const TERMS = [pay(1, 'Commencement of the course', '30', 'COMMENCEMENT', 'START_DATE'), pay(2, 'Middle of the course', '40', 'MID_COURSE', 'PERCENT_OF_DURATION', { date_value: '50' }), pay(3, 'Completion of the batch', '30', 'COMPLETION', 'END_DATE')];
 const save = (id: string, items: object[], who: 'super' | 'user' = 'super') => t.as(who).put(`/annexure-rows/${id}/payment-terms`, { items });
 
+describe('the rate of a row', () => {
+  it('can be corrected with a log of the old and new one; nothing else of the row can', async () => {
+    const other = await annexureId(t.db, 'ANNEXURE_2');
+    const at = async () => (await t.as('super').get(`/annexure-types/${other}/rows`)).body.data as { table: { columns: { rate: boolean }[] }; rows: Row[] };
+    await t.as('super').post(`/annexure-types/${other}/table`).attach('file', await word(table(ONE)), 'C.docx');
+    const first = await at();
+    expect(first.table.columns.map((c) => c.rate)).toEqual([false, false, false, false, true]);
+    const r = first.rows[1]!;
+    const put = (column: number, value: string, who: 'super' | 'management' = 'super') => t.as(who).put(`/annexure-rows/${r.id}/rates`, { rates: [{ column, value }] });
+    expect((await put(4, '1,40,000.00', 'management')).status).toBe(403);
+    expect((await put(1, 'Another name')).status).toBe(422);
+    for (const wrong of ['', '12a', '1.234', '-5']) expect((await put(4, wrong)).status, wrong).toBe(422);
+    const ok = await put(4, '1,40,000.00');
+    expect([ok.status, ok.body.data.cells]).toEqual([200, ['1', 'Made-up Course & Lab', 'Anyone', '3 Months', '1,40,000.00']]);
+    expect((await put(4, '1,40,000.00')).status).toBe(409);
+    expect((await put(4, 'Not Quoted')).status).toBe(200);
+    expect((await at()).rows[2]!.cells[4]).toBe('22');
+    const log = (await t.as('super').get(`/audit-logs?entity=annexure_row&record_id=${r.id}`)).body.data as object[];
+    expect(log).toHaveLength(2);
+    expect(log[1]).toMatchObject({ action: 'annexure_row.rate', before: { 'Rate quoted': '11' }, after: { sr_no: '1', 'Rate quoted': '1,40,000.00' } });
+    expect(log[0]).toMatchObject({ before: { 'Rate quoted': '1,40,000.00' }, after: { 'Rate quoted': 'Not Quoted' } });
+  });
+});
+
 describe('the Word file of an Annexure', () => {
   it('is read with its headings, widths, groups and rows, over all its pages', async () => {
     const r = await readAnnexureTable(await word(table([['Name', 'Value']], [1, 2]), table(ONE), table(TWO), table([['Total', '', '', '', '9']])));
