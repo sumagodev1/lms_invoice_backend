@@ -164,14 +164,18 @@ export async function getBatch(id: string, db?: Db) {
     db,
   );
   let terms_problem: string | null = null;
-  if (b.status === 'APPROVED' && !snapshot) {
+  /* Payment terms newer than those it has, which it gets only when they are asked for (revise). */
+  let newest_terms: Pick<Terms, 'milestone_set' | 'milestones'> | null = null;
+  if (b.status === 'APPROVED') {
     const raw = await one<Parameters<typeof resolveTerms>[1]>(
       'SELECT id, status, program_id, course_id, name, batch_quantity, approved_quantity, start_date, end_date, annexure_type_id, annexure_row_id FROM batches WHERE id = $1',
       [id],
       db,
     );
-    const r = await resolveTerms(db ?? database(), raw!);
-    terms_problem = 'problem' in r ? PROBLEM_TEXT[r.problem] : null;
+    const was = snapshot?.terms.financial;
+    const r = await resolveTerms(db ?? database(), raw!, was?.own_fee ? was : null);
+    if (!snapshot) terms_problem = 'problem' in r ? PROBLEM_TEXT[r.problem] : null;
+    else if (!('problem' in r) && r.terms.milestone_set.id !== snapshot.terms.milestone_set.id) newest_terms = { milestone_set: r.terms.milestone_set, milestones: r.terms.milestones };
   }
   const purchase_orders = await rows(
     `SELECT id, po_number, po_date, status, quantity, total_amount::text, template_version, created_at, cancelled_at, cancel_reason
@@ -187,7 +191,7 @@ export async function getBatch(id: string, db?: Db) {
     [id],
     db,
   );
-  return { ...b, snapshot, milestones, conflicts, terms_problem, purchase_orders, invoices };
+  return { ...b, snapshot, milestones, conflicts, terms_problem, newest_terms, purchase_orders, invoices };
 }
 
 async function checkRefs(db: Db, v: Partial<BatchInput>, errors: { field: string; message: string }[]) {
@@ -464,13 +468,13 @@ export const batchesService = {
 
   /*
    * Changes the configuration of a batch whose invoicing is already configured (PRD §7.2, OPEN_QUESTIONS Q-58): to another
-   * Annexure, to another fee, or to what is in force now. The fee is then that of this batch alone: its course keeps its own, for
+   * Annexure or row, or to another fee. It keeps its payment terms, also when newer ones are in force since, unless newest_terms asks for them (project owner, 2027-01-01). The fee is then that of this batch alone: its course keeps its own, for
    * every other batch. course_fee: back to the fee of the course. The engagement order is of the batch, not of its terms: changed alone,
    * it makes no new revision. cancel_invoices: another Annexure takes the place of the present one for the whole batch, so what is
    * issued by it is cancelled first; every one is named, so that none is cancelled that the user has not seen. reissue_invoices: the same under the present Annexure, each with a new invoice at
    * once on the new terms (project owner, 2026-12-29).
    */
-  async revise(who: By, id: string, { reason, annexure_type_id, annexure_row_id, fee, course_fee, engagement_order, cancel_invoices, reissue_invoices }: { reason: string; annexure_type_id?: string; annexure_row_id?: string | null; fee?: FeeInput; course_fee?: boolean; engagement_order?: string | null; cancel_invoices?: string[]; reissue_invoices?: string[] }) {
+  async revise(who: By, id: string, { reason, annexure_type_id, annexure_row_id, newest_terms, fee, course_fee, engagement_order, cancel_invoices, reissue_invoices }: { reason: string; annexure_type_id?: string; annexure_row_id?: string | null; newest_terms?: boolean; fee?: FeeInput; course_fee?: boolean; engagement_order?: string | null; cancel_invoices?: string[]; reissue_invoices?: string[] }) {
     /* The PDFs of invoices issued again: removed when nothing of it is kept. */
     const keys: string[] = [];
     return transaction(async (tx) => {
@@ -506,7 +510,7 @@ export const batchesService = {
       if (engagement_order !== undefined && engagement_order !== b.engagement_order) {
         await tx.query('UPDATE batches SET engagement_order = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [id, engagement_order, who.id]);
         await audit(tx, who, { action: 'batch.update', entity: 'batch', recordId: id, before: { engagement_order: b.engagement_order }, after: { engagement_order }, reason });
-        if (annexure === b.annexure_type_id && row === b.annexure_row_id && !fee && !course_fee)
+        if (annexure === b.annexure_type_id && row === b.annexure_row_id && !fee && !course_fee && !newest_terms)
           terms = Boolean(
             await one(
               'SELECT 1 FROM batch_milestones m JOIN batch_financial_snapshots s ON s.id = m.snapshot_id WHERE m.id = ANY($1::uuid[]) AND s.revision < (SELECT max(revision) FROM batch_financial_snapshots WHERE batch_id = $2)',
@@ -527,7 +531,7 @@ export const batchesService = {
       if (row !== b.annexure_row_id) await tx.query('UPDATE batches SET annexure_row_id = $2, updated_at = now(), updated_by = $3 WHERE id = $1', [id, row, who.id]);
       if (fee) checkFee(fee, b.start_date!);
       if (terms) {
-        const r = await reviseTerms(tx, id, who, reason, fee ? { ...fee, bid_reference: fee.bid_reference ?? null } : course_fee ? 'COURSE' : undefined, cancelled);
+        const r = await reviseTerms(tx, id, who, reason, fee ? { ...fee, bid_reference: fee.bid_reference ?? null } : course_fee ? 'COURSE' : undefined, cancelled, newest_terms);
         if ('problem' in r) throw AppError.state(PROBLEM_TEXT[r.problem]);
       }
       for (const i of again) await logRegenerated(tx, who, i.id, (await issueIn(tx, who, i.milestone_id, keys)).id, reason);

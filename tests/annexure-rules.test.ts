@@ -111,7 +111,7 @@ describe('a change of the rules', () => {
     await t.as('super').post(`/batches/${fresh}/approve`);
     expect(await rulesOf(fresh)).toContain('COMMENCEMENT');
 
-    const revised = await t.as('super').post(`/batches/${running}/revise-terms`, { reason: 'The client asked for a first payment' });
+    const revised = await t.as('super').post(`/batches/${running}/revise-terms`, { reason: 'The client asked for a first payment', newest_terms: true });
     expect(revised.status).toBe(200);
     expect(await rulesOf(running)).toContain('COMMENCEMENT');
   });

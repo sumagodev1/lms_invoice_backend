@@ -154,8 +154,17 @@ describe('a batch that follows a row', () => {
     await save(one.id, [pay(1, 'Commencement', '50', 'COMMENCEMENT', 'START_DATE'), pay(2, 'Completion', '50', 'COMPLETION', 'END_DATE')]);
     expect((await row('1')).terms!.version).toBe(2);
     expect(await shares(id)).toHaveLength(3);
-    /* What is in force now, with its row kept. */
-    expect((await changes(id, {})).status).toBe(200);
+    /* Another fee alone leaves its payment terms; the newest only when asked for. */
+    const fee = { fee_per_student: '7000', fee_includes_gst: false, tax_treatment: 'TAXABLE', gst_rate: '18' };
+    const changed = await changes(id, { fee });
+    expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+    expect(changed.body.data.snapshot.terms).toMatchObject({ financial: { fee_per_student: '7000.00' }, milestone_set: { version: 1 }, annexure_row: { sr_no: '1' } });
+    expect(changed.body.data.newest_terms).toMatchObject({ milestone_set: { version: 2 }, milestones: [{ percentage: '50.00' }, { percentage: '50.00' }] });
+    expect((await shares(id)).map((s) => s.split(' ')[1])).toEqual(['30', '40', '30']);
+    expect((await changes(id, {})).status).toBe(409);
+    const newest = await changes(id, { newest_terms: true });
+    expect(newest.status).toBe(200);
+    expect(newest.body.data.newest_terms).toBeNull();
     expect(await shares(id)).toEqual(['M1 50 2027-01-01', 'M2 50 2027-03-31']);
     expect((await changes(id, { annexure_row_id: two.id })).status).toBe(200);
     expect(await shares(id)).toEqual(['M1 25 2027-03-31', 'M2 25 2027-01-16', 'M3 20 2027-01-26', 'M4 30 2027-03-01']);

@@ -110,8 +110,11 @@ const lockBatch = (db: Db, id: string) =>
     db,
   );
 
-/* The terms a batch would get now: the configurations in force on its start date; with `own`, that fee instead of its course's. */
-export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Promise<{ terms: Terms } | { problem: TermsProblem }> {
+/*
+ * The terms a batch would get now: the configurations in force on its start date; with `own`, that fee instead of its course's; with
+ * `keep`, the Annexure, row and payment terms it has, whatever became of them since (only the fee is looked up).
+ */
+export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null, keep?: Terms | null): Promise<{ terms: Terms } | { problem: TermsProblem }> {
   if (b.status !== 'APPROVED' || !b.course_id || !b.program_id || !b.annexure_type_id || !b.start_date) return { problem: 'NOT_APPROVED' };
   const ofCourse = await one<Terms['financial'] & { milestone_config_set_id: string | null }>(
     `SELECT id AS config_id, version, fee_per_student, fee_includes_gst, pricing_method, billing_units, tax_treatment, gst_rate,
@@ -142,6 +145,16 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
     : ofCourse;
   if (!fin) return { problem: 'NO_FINANCIAL_CONFIG' };
   const effective = `status = 'ACTIVE' AND effective_from <= $2::date AND (effective_to IS NULL OR effective_to >= $2::date)`;
+  const program = (await one<Terms['program']>('SELECT id, name FROM programs WHERE id = $1', [b.program_id], db))!;
+  const course = (await one<Terms['course']>(
+    'SELECT id, name, code, category, duration_value, duration_unit FROM courses WHERE id = $1',
+    [b.course_id],
+    db,
+  ))!;
+  const { milestone_config_set_id: pinned, ...rest } = fin;
+  const financial = own && own.milestone_config_set_id !== undefined ? { ...rest, milestone_config_set_id: pinned } : rest;
+  if (keep)
+    return { terms: { annexure: keep.annexure, ...(keep.annexure_row ? { annexure_row: keep.annexure_row } : {}), program, course, financial, milestone_set: keep.milestone_set, milestones: keep.milestones } };
   /* The terms of the row it follows come before all others; a row without its own has those of the Annexure. */
   const row = b.annexure_row_id
     ? await one<NonNullable<Terms['annexure_row']>>('SELECT id, sr_no, programme, duration FROM annexure_rows WHERE id = $1 AND annexure_type_id = $2', [b.annexure_row_id, b.annexure_type_id], db)
@@ -173,14 +186,6 @@ export async function resolveTerms(db: Db, b: BatchRow, own?: OwnFee | null): Pr
   const annexure = (await one<Terms['annexure']>('SELECT id, code, name, workflow, rules FROM annexure_types WHERE id = $1', [b.annexure_type_id], db))!;
   /* The terms of a row may have every condition: its milestones go by that, in the service of their Annexure. */
   if (ofRow) annexure.rules = STANDARD_RULES;
-  const program = (await one<Terms['program']>('SELECT id, name FROM programs WHERE id = $1', [b.program_id], db))!;
-  const course = (await one<Terms['course']>(
-    'SELECT id, name, code, category, duration_value, duration_unit FROM courses WHERE id = $1',
-    [b.course_id],
-    db,
-  ))!;
-  const { milestone_config_set_id: pinned, ...rest } = fin;
-  const financial = own && own.milestone_config_set_id !== undefined ? { ...rest, milestone_config_set_id: pinned } : rest;
   return { terms: { annexure, ...(row ? { annexure_row: row } : {}), program, course, financial, milestone_set: set, milestones } };
 }
 
@@ -256,7 +261,7 @@ async function invoiceSummaries(db: Db, batchId: string): Promise<Map<string, In
  * The fee: `fee` = one of this batch alone; 'COURSE' = that of its course. Without it, a batch with a fee of its own keeps it under
  * the same Annexure; every other takes that of its course. `cancelled`: the numbers of the invoices cancelled for it, for the log.
  */
-export async function reviseTerms(db: Db, batchId: string, who: By, reason: string, fee?: OwnFee | 'COURSE', cancelled: string[] = []): Promise<{ revision: number } | { problem: TermsProblem }> {
+export async function reviseTerms(db: Db, batchId: string, who: By, reason: string, fee?: OwnFee | 'COURSE', cancelled: string[] = [], newest = false): Promise<{ revision: number } | { problem: TermsProblem }> {
   const b = await lockBatch(db, batchId);
   if (!b) return { problem: 'NOT_APPROVED' };
   const last = await one<{ id: string; revision: number; annexure_type_id: string; terms: Terms }>(
@@ -282,7 +287,9 @@ export async function reviseTerms(db: Db, batchId: string, who: By, reason: stri
   const kept = was.own_fee && !otherAnnexure ? was : null;
   /* Another amount under the same Annexure is charged as the batch's own fee was (per student, month or day), unless it says how. */
   const own = fee === 'COURSE' ? null : fee ? { ...fee, ...(kept && kept.milestone_config_set_id !== undefined ? { milestone_config_set_id: kept.milestone_config_set_id } : {}), ...(kept && !fee.pricing_method ? { pricing_method: kept.pricing_method, billing_units: kept.billing_units } : {}) } : kept;
-  const r = await resolveTerms(db, b, own);
+  /* It keeps the payment terms it has, unless it moves to another Annexure or row, or the newest are asked for (Q-58). */
+  const sameRow = (last.terms.annexure_row?.id ?? null) === b.annexure_row_id;
+  const r = await resolveTerms(db, b, own, !newest && !otherAnnexure && sameRow ? last.terms : null);
   if ('problem' in r) return r;
   const wanted = new Set(r.terms.milestones.map((m) => m.sequence));
   const done = new Map(current.filter((m) => invoiced.has(m.id)).map((m) => [m.sequence, m]));

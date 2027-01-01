@@ -426,12 +426,15 @@ describe('changing a batch that is already configured', () => {
       return set.body.data.id as string;
     };
     const wrong = await terms(['30', '50', '20']);
-    const r = await change(batchId, {});
+    const r = await change(batchId, { newest_terms: true });
     expect(r.status).toBe(409);
     expect(r.body.message).toMatch(/would add up to 120.00%, not 100%/);
+    /* A new fee is not held up by them: the batch keeps its own. */
+    expect((await change(batchId, { fee: fee('12000.00') })).status).toBe(200);
+    expect((await milestonesOf(t, batchId)).map((m) => m.percentage)).toEqual(['50.00', '40.00', '10.00']);
     expect((await t.as('super').post(`/milestone-configs/${wrong}/deactivate`, { reason: 'Does not fit' })).status).toBe(200);
     await terms(['50', '30', '20']);
-    expect((await change(batchId, {})).status).toBe(200);
+    expect((await change(batchId, { newest_terms: true })).status).toBe(200);
     expect((await milestonesOf(t, batchId)).map((m) => m.percentage)).toEqual(['50.00', '30.00', '20.00']);
   });
 
