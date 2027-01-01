@@ -27,7 +27,8 @@ export const item = z
     description: optionalText('Description', 1000).optional().default(null),
     percentage: percent('Percentage'),
     eligibility_type: z.enum(ELIGIBILITY_TYPES),
-    eligibility_condition: text('Eligibility condition', 3, 1000),
+    /* A description nothing depends on, and not asked for any more (project owner, 2027-01-01): without it, the name. */
+    eligibility_condition: optionalText('Eligibility condition', 1000).optional(),
     date_method: z.enum(DATE_METHODS),
     date_value: dateValue,
     fixed_date: isoDate('Fixed date').nullable().optional().default(null),

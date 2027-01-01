@@ -39,6 +39,15 @@ describe('milestone configuration rules', () => {
     expect(act.status).toBe(422);
   });
 
+  it('needs no description of the condition: without one the name is kept there', async () => {
+    const a1 = await annexureId(t.db, 'ANNEXURE_1');
+    const plain = items([50, 50]).map(({ eligibility_condition: _c, ...i }, n) => (n ? { ...i, name: 'AB' } : i));
+    const draft = await t.as('super').post('/milestone-configs', { annexure_type_id: a1, name: 'No description', effective_from: '2031-01-01', items: plain });
+    expect(draft.status, JSON.stringify(draft.body)).toBe(201);
+    expect(draft.body.data.problems).toEqual([]);
+    expect((draft.body.data.items as { eligibility_condition: string }[]).map((i) => i.eligibility_condition)).toEqual(['Milestone 1', 'Milestone AB']);
+  });
+
   it('an overlapping active version is refused unless the older one is superseded', async () => {
     const a1 = await annexureId(t.db, 'ANNEXURE_1');
     const draft = await t.as('super').post('/milestone-configs', { annexure_type_id: a1, name: 'New A1', effective_from: '2027-04-01', items: items([60, 40]) });

@@ -87,7 +87,6 @@ export function setProblems(annexure: AnnexureSource, items: MilestoneTerms[]): 
   if (!total.equals(100)) out.push(`The milestone percentages add up to ${total.toFixed(2)}%; they must total 100%`);
   for (const i of items) {
     if (!dec(i.percentage).gt(0)) out.push(`${i.code}: the percentage must be positive`);
-    if (!i.eligibility_condition?.trim()) out.push(`${i.code}: describe the eligibility condition`);
     if (i.eligibility_type === 'PLACEMENT' && !i.placement_threshold) out.push(`${i.code}: set the placement threshold`);
   }
   out.push(...workflowOf(annexure).validateSet(items));
@@ -140,6 +139,12 @@ async function scope(db: Db, body: Pick<SetInput, 'annexure_type_id' | 'program_
   return { programId, courseId: body.course_id ?? null };
 }
 
+/* The column needs at least 3 characters. */
+const conditionOf = (i: MilestoneTerms) => {
+  const given = i.eligibility_condition?.trim() || i.name;
+  return given.length < 3 ? `Milestone ${given}` : given;
+};
+
 export async function writeItems(db: Db, setId: string, items: MilestoneTerms[]) {
   await db.query('DELETE FROM milestone_config_items WHERE set_id = $1', [setId]);
   for (const i of items)
@@ -149,7 +154,7 @@ export async function writeItems(db: Db, setId: string, items: MilestoneTerms[])
          not_payable_after_days, payment_terms_days)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17)`,
       [
-        setId, i.sequence, i.code, i.name, i.description, i.percentage, i.eligibility_type, i.eligibility_condition, i.date_method,
+        setId, i.sequence, i.code, i.name, i.description, i.percentage, i.eligibility_type, conditionOf(i), i.date_method,
         i.date_value, i.fixed_date, json(i.required_verifications), json(i.required_documents), i.requires_approval,
         i.placement_threshold, i.not_payable_after_days, i.payment_terms_days,
       ],
